@@ -20,7 +20,7 @@ Google 提供了一个 `okhttp` 到 `Cronet` 的桥接实现 [cronet-transport-f
 ## 引入本库
 ```
     // 引入本库
-    implementation("io.github.limuyang2:okcronet:1.0.6")
+    implementation("io.github.limuyang2:okcronet:1.1.0")
 ```
 
 ## 引入 Cronet 库
@@ -64,14 +64,11 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
             httpCacheDir.mkdir()
         }
 
-        CronetEngine.Builder(
-            NativeCronetEngineBuilderImpl(this.applicationContext)
-        )
+        CronetEngine.Builder(this.applicationContext)
             .setStoragePath(httpCacheDir.absolutePath)
             .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK, 1048576)
             .enableHttp2(true)
             .enableQuic(true)
-            .setThreadPriority(-1)
             .enableBrotli(true)
             .build()
     }

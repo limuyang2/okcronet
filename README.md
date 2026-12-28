@@ -19,7 +19,7 @@ For answers about `okhttp`'s support for HTTP3/QUIC, you can view this [issues](
 You need to reference both the OkCronet library and the Cronet library.
 ## okcronet Library:
 ```
-implementation("io.github.limuyang2:okcronet:1.0.6")
+implementation("io.github.limuyang2:okcronet:1.1.0")
 ```
 
 ## Cronet Library:
@@ -57,14 +57,11 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
             httpCacheDir.mkdir()
         }
 
-        CronetEngine.Builder(
-            NativeCronetEngineBuilderImpl(this.applicationContext)
-        )
+        CronetEngine.Builder(this.applicationContext)
             .setStoragePath(httpCacheDir.absolutePath)
             .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK, 1048576)
             .enableHttp2(true)
             .enableQuic(true)
-            .setThreadPriority(-1)
             .enableBrotli(true)
             .build()
     }
