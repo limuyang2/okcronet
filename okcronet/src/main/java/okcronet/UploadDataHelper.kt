@@ -25,6 +25,7 @@ package okcronet
 
 import okcronet.http.RequestBody
 import okcronet.http.MultipartBody
+import okcronet.upload.BufferedUploadReader
 import okcronet.upload.PipeUploadReader
 import okcronet.upload.ReaderUploadDataProvider
 import okcronet.upload.MemoryUploadReader
@@ -62,17 +63,18 @@ class UploadDataHelper private constructor() {
             val contentLength = requestBody.length()
             val direct = UploadReaderFactory.directReader(requestBody, contentLength)
             if (direct != null) return ReaderUploadDataProvider(direct, direct is MemoryUploadReader)
-            return when {
-                contentLength == -1L || contentLength > IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES ->
-                    ReaderUploadDataProvider(
-                        if (requestBody is MultipartBody) {
-                            MultipartUploadReader(requestBody, contentLength, writeTimeoutMillis)
-                        } else {
-                            PipeUploadReader(requestBody, contentLength, writeTimeoutMillis)
-                        }
-                    )
-                else -> InMemoryRequestBodyConverter(requestBody, contentLength)
+            if (requestBody is MultipartBody) {
+                return if (contentLength in 0..IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES) {
+                    InMemoryRequestBodyConverter(requestBody, contentLength)
+                } else {
+                    ReaderUploadDataProvider(MultipartUploadReader(requestBody, contentLength, writeTimeoutMillis))
+                }
             }
+            val input = PipeUploadReader(requestBody, contentLength, writeTimeoutMillis)
+            return ReaderUploadDataProvider(
+                if (contentLength in 1..IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES) BufferedUploadReader(input)
+                else input
+            )
         }
 
         /**

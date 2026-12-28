@@ -1,6 +1,7 @@
 package io.github.limuyang2.okcronet
 
 import okcronet.http.MediaType.Companion.toMediaType
+import okcronet.http.FormBody
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody
@@ -22,6 +23,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -42,6 +45,43 @@ class UploadDataProviderTest {
             text.toRequestBody("text/plain; charset=utf-16le".toMediaType()),
             text.toByteArray(Charsets.UTF_16LE)
         )
+    }
+
+    @Test
+    fun smallCustomBody_replayUsesEncodedBytesOnce() {
+        val bytes = ByteArray(1024 * 1024) { it.toByte() }
+        var writes = 0
+        val body = object : RequestBody() {
+            override fun length() = bytes.size.toLong()
+            override fun contentType() = null
+            override fun writeTo(sink: BufferedSink) {
+                writes++
+                sink.write(bytes)
+            }
+        }
+        assertReplay(body, bytes)
+        assertEquals(1, writes)
+    }
+
+    @Test
+    fun formBuilderReuse_preservesEncodedBytesAndLength() {
+        val builder = FormBody.Builder().add("first", "a+b")
+        val original = builder.build()
+        builder.add("second", "value")
+        assertReplay(original, "first=a%2Bb".toByteArray())
+    }
+
+    @Test
+    fun fileTruncatedAfterLength_failsWithNoSuccessfulReads() {
+        val file = files.newFile().apply { writeBytes(ByteArray(64)) }
+        file.toRequestBody().toUploadDataProvider().use { provider ->
+            assertEquals(64L, provider.length)
+            file.writeBytes(byteArrayOf())
+            val sink = TestSink()
+            provider.read(sink, ByteBuffer.allocateDirect(32))
+            assertTrue(sink.error is IOException)
+            assertEquals(0, sink.successfulReads)
+        }
     }
 
     @Test
@@ -156,6 +196,44 @@ class UploadDataProviderTest {
                 assertEquals(1, sink.rewinds)
                 assertArrayEquals(expected, provider.readAll())
             }
+        }
+    }
+
+    @Test
+    fun multipart_atomicReplacement_replaysOriginalFile() {
+        val original = ByteArray(1024 * 1024) { 1 }
+        val file = files.newFile().apply { writeBytes(original) }
+        val replacement = files.newFile().apply { writeBytes(ByteArray(original.size) { 2 }) }
+        val body = MultipartBody.Builder().addFormDataPart("file", file.name, file.toRequestBody()).build()
+        body.toUploadDataProvider().use { provider ->
+            val first = provider.readAll()
+            Files.move(replacement.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            provider.rewind(TestSink())
+            assertArrayEquals(first, provider.readAll())
+        }
+    }
+
+    @Test
+    fun smallBody_timeoutBeforeFirstByte_stopsWriter() {
+        val stopped = CountDownLatch(1)
+        val body = object : RequestBody() {
+            override fun length() = 1L
+            override fun contentType() = null
+            override fun writeTo(sink: BufferedSink) {
+                try {
+                    CountDownLatch(1).await(2, TimeUnit.SECONDS)
+                    sink.writeByte(42)
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        body.toUploadDataProvider(200).use {
+            val sink = TestSink()
+            it.read(sink, ByteBuffer.allocateDirect(32))
+            assertTrue(sink.error?.cause is TimeoutException)
+            assertEquals(0, sink.successfulReads)
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
         }
     }
 

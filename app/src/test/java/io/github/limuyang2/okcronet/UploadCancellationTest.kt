@@ -33,7 +33,13 @@ class UploadCancellationTest {
         checkCancellation(async = true)
     }
 
-    private fun checkCancellation(async: Boolean) {
+    @Test
+    fun smallFixedBody_cancelBeforeFirstByte_releasesUpload() {
+        checkCancellation(async = false, length = 1L)
+        checkCancellation(async = true, length = 1L)
+    }
+
+    private fun checkCancellation(async: Boolean, length: Long = -1L) {
         val engine = DeferredCloseEngine()
         val executor = Executors.newSingleThreadExecutor()
         val client = CronetClient.Builder(engine)
@@ -46,7 +52,7 @@ class UploadCancellationTest {
         val release = CountDownLatch(1)
         val body = object : RequestBody() {
             override fun contentType() = null
-            override fun length() = -1L
+            override fun length() = length
             override fun writeTo(sink: BufferedSink) {
                 try {
                     writing.countDown()

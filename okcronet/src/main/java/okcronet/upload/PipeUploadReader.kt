@@ -140,3 +140,31 @@ internal class PipeUploadReader(
         val writers = Executors.newCachedThreadPool()
     }
 }
+
+/** Small, known-length user bodies stay replayable without running writeTo on an upload worker. */
+internal class BufferedUploadReader(private val input: PipeUploadReader) : UploadReader {
+    override val contentLength = input.contentLength
+    private var cached: MemoryUploadReader? = null
+
+    override fun read(target: ByteBuffer): Int {
+        val ready = cached ?: materialize().also { cached = it }
+        return ready.read(target)
+    }
+
+    private fun materialize(): MemoryUploadReader {
+        val data = ByteBuffer.allocate(contentLength.toInt())
+        input.use {
+            while (data.hasRemaining()) {
+                if (it.read(data) == -1) throw IOException("Incomplete upload body")
+            }
+        }
+        data.flip()
+        return MemoryUploadReader(data)
+    }
+
+    override fun rewind() {
+        cached?.rewind()
+    }
+
+    override fun close() = input.close()
+}
