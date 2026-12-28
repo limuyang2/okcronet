@@ -27,90 +27,33 @@ import okcronet.http.CookieJar
 import okcronet.http.MediaType.Companion.toMediaTypeOrNull
 import okcronet.http.Request
 import okcronet.http.Response
-import okcronet.http.ResponseBody
 import okcronet.http.ResponseBody.Companion.asResponseBody
-import okio.Source
-import okio.buffer
-import org.chromium.net.UrlResponseInfo
 import java.io.IOException
-import java.net.ProtocolException
 
-/**
- * Cronet 回调的一个实现，获取[Response]类型。
- *
- * An implementation of the Cronet callback. Get [Response] type.
- */
-class ResponseCallback(private val request: Request, readTimeoutMillis: Long, cookieJar: CookieJar? = null, isFollowRedirect: Boolean) :
-    SourceCallback(readTimeoutMillis, cookieJar, isFollowRedirect) {
+class ResponseCallback(
+    private val request: Request,
+    readTimeoutMillis: Long,
+    cookieJar: CookieJar? = null,
+    isFollowRedirect: Boolean
+) : SourceCallback(readTimeoutMillis, cookieJar, isFollowRedirect) {
+    init {
+        requestMethod = request.method
+    }
 
-    /**
-     * 注意：这里可能会发生阻塞，不建议在主线线程使用
-     *
-     * Note: Blocking may occur here. It is not recommended to use it on the main thread.
-     */
+    private val sharedResponse by lazy {
+        val info = urlResponseInfo
+        val contentType = info.headerValues("Content-Type").lastOrNull()?.toMediaTypeOrNull()
+        val body = bufferedSource.asResponseBody(contentType, responseLength)
+        body.control = downloadControl
+        Response.Builder()
+            .urlResponseInfo(info)
+            .requestParameter(request)
+            .body(body)
+            .build()
+    }
+
+    /** The same buffered body is shared by all accesses to this response. */
     val response: Response
         @Throws(IOException::class)
-        get() = createResponse(request, urlResponseInfo, source)
-
-
-    /**
-     * 通过Cronet回调创建 [Response]
-     *
-     * Create [Response] via Cronet callback.
-     */
-    @Throws(IOException::class)
-    private fun createResponse(
-        request: Request, cronetResponseInfo: UrlResponseInfo, bodySource: Source
-    ): Response {
-        val responseBuilder = Response.Builder()
-            .urlResponseInfo(cronetResponseInfo)
-            .requestParameter(request)
-
-        val responseBody = createResponseBody(
-            cronetResponseInfo,
-            bodySource
-        )
-        return responseBuilder.body(responseBody).build()
-    }
-
-    /**
-     * 通过Cronet回调创建 [ResponseBody]
-     *
-     * Create [ResponseBody] via Cronet callback.
-     */
-    @Throws(IOException::class)
-    private fun createResponseBody(
-        cronetResponseInfo: UrlResponseInfo,
-        bodySource: Source
-    ): ResponseBody {
-
-        val contentType = getLastHeaderValue("Content-Type", cronetResponseInfo)
-
-        val contentLengthString =
-            getLastHeaderValue("Content-Length", cronetResponseInfo)
-
-        val contentLength: Long = try {
-            contentLengthString?.toLong() ?: -1
-        } catch (_: NumberFormatException) {
-            -1
-        }
-
-        val httpStatusCode = cronetResponseInfo.httpStatusCode
-        if ((httpStatusCode == 204 || httpStatusCode == 205) && contentLength > 0) {
-            throw ProtocolException(
-                "HTTP $httpStatusCode had non-zero Content-Length: $contentLengthString"
-            )
-        }
-        return bodySource.buffer()
-            .asResponseBody(contentType?.toMediaTypeOrNull(), contentLength)
-    }
-
-    /**
-     * 返回给定名称的最后一个值，如果没有值，则返回null。
-     *
-     * Returns the last header value for the given name, or null if the header isn't present.
-     */
-    private fun getLastHeaderValue(name: String, responseInfo: UrlResponseInfo): String? {
-        return responseInfo.allHeaders[name]?.lastOrNull()
-    }
+        get() = sharedResponse
 }

@@ -86,9 +86,9 @@ interface Call : Cloneable {
     val isCanceled: Boolean
 
     /**
-     * Returns a timeout that spans the entire call: resolving DNS, connecting, writing the request
-     * body, server processing, and reading the response body. If the call requires redirects or
-     * retries all must complete within one timeout period.
+     * Returns the timeout for obtaining a response, including redirects and retries.
+     * Body reads use the configured read timeout. An explicit deadline set before execution
+     * also applies to the response source.
      *
      */
     fun timeout(): Timeout

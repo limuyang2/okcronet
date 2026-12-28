@@ -41,6 +41,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     var urlRequest: UrlRequest? = null
 
     private val activeUpload = AtomicReference<ReaderUploadDataProvider?>()
+    private val downloads = mutableSetOf<SourceCallback>()
     private var progressConfig: UploadProgressConfig? = null
     @Volatile
     private var progress: UploadProgressDispatcher? = null
@@ -48,7 +49,8 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     internal fun cancel() {
         activeUpload.get()?.cancel()
         progress?.cancel()
-        urlRequest?.cancel()
+        val pending = synchronized(downloads) { downloads.toList() }
+        pending.forEach { it.abort(IOException("Request canceled")) }
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -61,8 +63,18 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         val callback = ResponseCallback(
             request, client.readTimeoutMillis, client.cookieJar, client.isFollowRedirect
         )
+        val call = chain.call()
+        if (call.timeout().hasDeadline()) callback.deadlineNanos = call.timeout().deadlineNanoTime()
+        callback.progress = request.tag(DownloadProgressConfig::class)?.dispatcher(call)
+        callback.onBodyEnd = {
+            synchronized(downloads) { downloads.remove(callback) }
+            client.dispatcher.released(callback)
+        }
+        client.dispatcher.track(callback, call)
+        synchronized(downloads) { downloads.add(callback) }
         try {
             if (upload != null) {
+                upload.onBodySupplied = callback.waitForUpload()
                 upload.onClosed = { activeUpload.compareAndSet(upload, null) }
                 activeUpload.set(upload)
             }
@@ -78,6 +90,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 urlRequestBuilder.setUploadDataProvider(upload, upload.executor)
             }
             val activeRequest = urlRequestBuilder.build()
+            callback.bind(activeRequest)
             urlRequest = activeRequest
             if (chain.call().isCanceled) throw IOException("This request is canceled")
             activeRequest.start()
@@ -91,6 +104,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         } catch (failure: Throwable) {
             // Cronet may defer provider.close() until read() returns. Wake a pending
             // pipe read even when the producer has no timeout and hasn't written yet.
+            callback.abort(failure as? IOException ?: IOException(failure))
             upload?.closeAfterFailure(failure)
             throw failure
         }

@@ -59,6 +59,7 @@ internal class ReaderUploadDataProvider(
     private var started = false
     private var lengthAccepted = false
     var onClosed: (() -> Unit)? = null
+    var onBodySupplied: (() -> Unit)? = null
 
     fun observe(dispatcher: UploadProgressDispatcher) {
         progress = dispatcher
@@ -75,12 +76,12 @@ internal class ReaderUploadDataProvider(
                 throw e
             }
         }
-        if (contentLength == 0L && progress != null) reportEmptyBody(accepted = true)
+        if (contentLength == 0L) reportEmptyBody(accepted = true)
         return contentLength
     }
 
     fun onRequestStarted() {
-        if (contentLength == 0L && progress != null) reportEmptyBody(accepted = false)
+        if (contentLength == 0L) reportEmptyBody(accepted = false)
     }
 
     // getLength() can run inside start(), or later on Cronet's upload executor.
@@ -90,6 +91,7 @@ internal class ReaderUploadDataProvider(
         if (started && lengthAccepted && !finished) {
             finished = true
             progress?.record(attempt, 0L, true)
+            onBodySupplied?.invoke()
         }
     }
 
@@ -127,6 +129,7 @@ internal class ReaderUploadDataProvider(
             return
         }
         progress?.record(attempt, bytesRead, finished)
+        if (finished) onBodySupplied?.invoke()
         uploadDataSink.onReadSucceeded(finalChunk)
     }
 

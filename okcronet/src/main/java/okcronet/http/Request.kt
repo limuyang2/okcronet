@@ -23,9 +23,12 @@
  */
 package okcronet.http
 
+import okcronet.DownloadProgressConfig
+import okcronet.DownloadProgressListener
 import okcronet.UploadProgressListener
 import okcronet.http.HttpUrl.Companion.toHttpUrl
 import okcronet.http.RequestBody.Companion.EMPTY_REQUEST_BODY
+import okcronet.transfer.MainThreadExecutor
 import okcronet.upload.UploadProgressConfig
 import org.chromium.net.UrlRequest
 import java.io.IOException
@@ -212,6 +215,21 @@ class Request private constructor(
             intervalMillis: Long,
             listener: UploadProgressListener
         ): Builder = tag(UploadProgressConfig::class, UploadProgressConfig(executor, intervalMillis, listener))
+
+        /** Observe decoded bytes delivered to Okio on the main thread. Pass null to remove. */
+        fun downloadProgress(listener: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?): Builder {
+            if (listener == null) return tag(DownloadProgressConfig::class, null)
+            return downloadProgress(MainThreadExecutor, 100L) { _, event ->
+                listener(event.downloadedBytes, event.totalBytes)
+            }
+        }
+
+        /** Intermediate events may be coalesced when the observer is busy. */
+        fun downloadProgress(
+            executor: Executor,
+            intervalMillis: Long,
+            listener: DownloadProgressListener
+        ): Builder = tag(DownloadProgressConfig::class, DownloadProgressConfig(executor, intervalMillis, listener))
 
         fun delete(body: RequestBody = EMPTY_REQUEST_BODY) = method("DELETE", body)
 

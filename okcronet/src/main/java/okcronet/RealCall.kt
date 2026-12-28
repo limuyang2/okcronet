@@ -28,7 +28,7 @@ import okcronet.http.Response
 import okio.AsyncTimeout
 import okio.Timeout
 import java.io.IOException
-import java.util.concurrent.ExecutionException
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -65,14 +65,15 @@ internal class RealCall(
 
     override fun execute(): Response {
         evaluateExecutionPreconditions()
+        timeout.enter()
+        client.dispatcher.add(this)
+        return runRegisteredCall()
+    }
+
+    private fun runRegisteredCall(): Response {
         try {
-            timeout.enter()
-            client.dispatcher.add(this)
-            return toHookResponse(getResponseWithInterceptorChain())
-        } catch (e: RuntimeException) {
-            throw e
-        } catch (e: IOException) {
-            throw e
+            if (isCanceled) throw IOException("Request canceled")
+            return getResponseWithInterceptorChain()
         } finally {
             timeout.exit()
             client.dispatcher.finished(this)
@@ -83,30 +84,35 @@ internal class RealCall(
         evaluateExecutionPreconditions()
         timeout.enter()
 
-        client.responseCallbackExecutor.execute {
-            try {
-                client.dispatcher.add(this)
-
-                val response = getResponseWithInterceptorChain()
-                timeout.exit()
-                client.dispatcher.finished(this)
-                responseCallback.onResponse(this, toHookResponse(response))
-            } catch (e: ExecutionException) {
-                timeout.exit()
-                client.dispatcher.finished(this)
-                responseCallback.onFailure(this, IOException(e.cause ?: e))
-                return@execute
-            } catch (e: IOException) {
-                timeout.exit()
-                client.dispatcher.finished(this)
-                responseCallback.onFailure(this, e)
-                return@execute
-            } catch (e: Throwable) {
-                timeout.exit()
-                client.dispatcher.finished(this)
-                responseCallback.onFailure(this, IOException(e))
-                return@execute
+        client.dispatcher.add(this)
+        val taskStarted = AtomicBoolean()
+        val task = Runnable {
+            taskStarted.set(true)
+            val response = try {
+                runRegisteredCall()
+            } catch (e: Exception) {
+                responseCallback.onFailure(this, e as? IOException ?: IOException(e))
+                return@Runnable
             }
+
+            // Once delivered, a consumer exception cannot turn into a second callback.
+            try {
+                responseCallback.onResponse(this, response)
+            } catch (_: IOException) {
+                response.close()
+            } catch (e: Throwable) {
+                response.close()
+                throw e
+            }
+        }
+        try {
+            client.responseCallbackExecutor.execute(task)
+        } catch (e: RejectedExecutionException) {
+            // A caller-provided executor can run the callback inline.
+            if (taskStarted.get()) throw e
+            timeout.exit()
+            client.dispatcher.finished(this)
+            responseCallback.onFailure(this, IOException("Callback executor rejected request", e))
         }
     }
 
@@ -145,7 +151,14 @@ internal class RealCall(
             request = request,
         )
 
-        return chain.proceed(request)
+        return try {
+            chain.proceed(request)
+        } catch (failure: Throwable) {
+            // An application interceptor may reject a response after proceed() returned.
+            // The caller never receives it, so release all outstanding response sources.
+            callCronetInterceptor?.cancel()
+            throw failure
+        }
     }
 
     /**
@@ -168,15 +181,4 @@ internal class RealCall(
             }
         }
     }
-
-
-    private fun toHookResponse(response: Response): Response =
-        checkNotNull(response.body).let {
-            response.newBuilder().body(object : CronetTransportResponseBody(it) {
-                override fun customCloseHook() {
-                    timeout.exit()
-                }
-            }).build()
-        }
-
 }

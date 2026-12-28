@@ -23,6 +23,7 @@
  */
 package okcronet.http
 
+import okcronet.DownloadControl
 import okcronet.http.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 import org.chromium.net.UrlResponseInfo
@@ -114,6 +115,9 @@ class Response internal constructor(
      */
     val receivedByteCount: Long
         get() = urlResponseInfo.receivedByteCount
+
+    /** Short-lived control for this response, when backed by a Cronet download. */
+    val downloadControl: DownloadControl? get() = body?.control
 
     fun newBuilder(): Builder = Builder(this)
 

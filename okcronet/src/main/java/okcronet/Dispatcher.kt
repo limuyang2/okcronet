@@ -1,34 +1,32 @@
 package okcronet
 
-import java.util.ArrayDeque
+class Dispatcher {
+    private val calls = mutableSetOf<RealCall>()
+    // A delivered response no longer occupies an execution slot but is still cancelable.
+    private val downloads = mutableMapOf<SourceCallback, Call>()
 
-/**
- * @author 李沐阳
- * @date 2025/3/14
- * @description
- */
-class Dispatcher() {
-
-    private val calls = ArrayDeque<RealCall>()
-
-    @Synchronized internal fun add(call: RealCall) {
+    @Synchronized
+    internal fun add(call: RealCall) {
         calls.add(call)
     }
 
-    /**
-     * Cancel all calls
-     */
-    @Synchronized fun cancelAll() {
-        while (calls.isNotEmpty()) {
-            calls.pollFirst()?.cancel()
-        }
+    @Synchronized
+    internal fun finished(call: RealCall) {
+        calls.remove(call)
     }
 
-    @Synchronized internal fun finished(call: RealCall) {
-        synchronized(this) {
-            calls.remove(call)
-        }
+    @Synchronized
+    internal fun track(callback: SourceCallback, call: Call) {
+        downloads[callback] = call
     }
 
+    @Synchronized
+    internal fun released(callback: SourceCallback) {
+        downloads.remove(callback)
+    }
 
+    fun cancelAll() {
+        val snapshot = synchronized(this) { calls + downloads.values }
+        snapshot.forEach { it.cancel() }
+    }
 }

@@ -79,7 +79,9 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
         .build()
 
     // Initiate network requests synchronously
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 
 ```
 
@@ -98,8 +100,36 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
         .build()
 
     // Initiate network requests synchronously
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 ```
+
+## Download progress and short pauses
+
+Run the download on an I/O thread. The convenience listener runs on the Android main thread and coalesces intermediate events over 100 ms. Use `downloadProgress(null)` to remove it.
+
+```kotlin
+val request = Request.Builder()
+    .url("https://example.com/file.bin")
+    .downloadProgress { downloadedBytes, totalBytes ->
+        println("$downloadedBytes / $totalBytes")
+    }
+    .build()
+
+cronetClient.newCall(request).execute().use { response ->
+    check(response.isSuccessful)
+    file.outputStream().use { output ->
+        checkNotNull(response.body).byteStream().copyTo(output)
+    }
+}
+```
+
+Use `downloadProgress(executor, 100L) { call, event -> ... }` for detailed events. Progress counts body bytes delivered to Okio, including bytes buffered by prefetch or `peekBody()`. The total is -1 for transparent decompression or an unknown length. Reading EOF sets `bodyComplete`. Closing early drops queued progress.
+
+Obtain `response.downloadControl` inside `use`. Another thread can call `pause()` and `resume()`. Pausing suspends the idle read timer while an explicit deadline still applies. Okio can serve already buffered bytes and one pending network read may complete. Use `call.cancel()` or `cronetClient.cancelAll()` to terminate a paused download.
+
+`receivedBytes` counts body bytes from Cronet and `deliveredBytes` counts bytes handed to Okio. For a new request, resume from the synced file offset and check the resource validator and the 206 Content-Range before appending. The control manages a short pause within one response. The file task owns persistent checkpoints.
 
 ## Upload progress
 

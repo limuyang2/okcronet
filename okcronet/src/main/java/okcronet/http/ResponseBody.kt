@@ -23,6 +23,7 @@
  */
 package okcronet.http
 
+import okcronet.DownloadControl
 import okcronet.http.MediaType.Companion.toMediaTypeOrNull
 import okio.Buffer
 import okio.BufferedSource
@@ -36,6 +37,8 @@ import java.nio.charset.Charset
  * @description
  */
 abstract class ResponseBody: Closeable {
+    internal var control: DownloadControl? = null
+
     /** 多次调用 [charStream] 必须返回同一个实例。 */
     private var reader: Reader? = null
 

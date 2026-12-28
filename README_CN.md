@@ -86,7 +86,9 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
         .build()
 
     // 同步方式发起网络请求
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 
 ```
 
@@ -105,8 +107,36 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
         .build()
 
     // 同步方式发起网络请求
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 ```
+
+## 下载进度与短暂停
+
+在 I/O 线程执行下载。便捷监听器在 Android 主线程回调，默认按 100 ms 合并中间事件，`downloadProgress(null)` 可移除监听。
+
+```kotlin
+val request = Request.Builder()
+    .url("https://example.com/file.bin")
+    .downloadProgress { downloadedBytes, totalBytes ->
+        println("$downloadedBytes / $totalBytes")
+    }
+    .build()
+
+cronetClient.newCall(request).execute().use { response ->
+    check(response.isSuccessful)
+    file.outputStream().use { output ->
+        checkNotNull(response.body).byteStream().copyTo(output)
+    }
+}
+```
+
+详细回调使用 `downloadProgress(executor, 100L) { call, event -> ... }`。进度按已交给 Okio 的正文计数，包含预取和 `peekBody()` 拉入缓存的数据。透明解压或总长度未知时，`totalBytes` 为 -1。读到 EOF 后 `bodyComplete` 为 true。提前关闭会取消待投递的进度。
+
+在 `use` 内取得 `response.downloadControl`，可从其他线程调用 `pause()` 和 `resume()`。暂停期间阻塞的读取会等待恢复，已缓存的数据仍可消费，最多一块在途数据可能继续到达。暂停挂起空闲读取计时，显式 deadline 继续生效。`call.cancel()` 和 `cronetClient.cancelAll()` 可终止暂停中的请求。
+
+`receivedBytes` 表示 Cronet 已返回的正文字节，`deliveredBytes` 表示交给 Okio 的字节。跨请求续传应以实际同步到文件的偏移为准，按资源校验器和 `Content-Range` 校验 206 后再追加。当前提供同一响应的短时暂停与恢复，持久化检查点由文件任务管理。
 
 ## 上传进度
 

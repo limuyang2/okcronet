@@ -23,29 +23,22 @@
  */
 package okcronet
 
-import okcronet.http.MediaType
-import okcronet.http.ResponseBody
-import okio.BufferedSource
+/**
+ * Controls the response's next reads. Buffered Okio data may still be consumed while paused.
+ * For short pauses only. A closed or failed connection needs a new request.
+ */
+interface DownloadControl {
+    val isPaused: Boolean
 
-internal abstract class CronetTransportResponseBody protected constructor(private val delegate: ResponseBody) :
-    ResponseBody() {
+    /** Decoded body bytes returned by Cronet, including any prefetch. */
+    val receivedBytes: Long
 
-    override fun contentType(): MediaType? {
-        return delegate.contentType()
-    }
+    /** Bytes handed to Okio, including peek and buffering. Use a synced file offset for resumption. */
+    val deliveredBytes: Long
 
-    override fun contentLength(): Long {
-        return delegate.contentLength()
-    }
+    /** Returns true only when the state changes. One pending network read may still complete. */
+    fun pause(): Boolean
 
-    override fun source(): BufferedSource {
-        return delegate.source()
-    }
-
-    override fun close() {
-        delegate.close()
-        customCloseHook()
-    }
-
-    protected abstract fun customCloseHook()
+    /** Releases a paused reader. */
+    fun resume(): Boolean
 }

@@ -23,42 +23,7 @@
  */
 package okcronet
 
-import java.io.IOException
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
-import java.util.concurrent.Future
-
-/**
- * @author 李沐阳
- * @date 2023/3/3
- * @description
- */
-@Throws(IOException::class)
-internal fun <T> Future<T>.getValue(): T {
-    return try {
-        this.getUninterruptibly()
-    } catch (e: ExecutionException) {
-        throw IOException(e.cause ?: e)
-    }
-}
-
-@Throws(ExecutionException::class)
-internal fun  <T> Future<T>.getUninterruptibly(): T {
-    var interrupted = false
-    try {
-        while (true) {
-            try {
-                return this.get()
-            } catch (_: InterruptedException) {
-                interrupted = true
-            }
-        }
-    } finally {
-        if (interrupted) {
-            Thread.currentThread().interrupt()
-        }
-    }
-}
 
 internal enum class DirectExecutor : Executor {
     INSTANCE;
