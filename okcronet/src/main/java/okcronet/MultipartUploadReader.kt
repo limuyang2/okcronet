@@ -31,6 +31,8 @@ import okcronet.http.FileRequestBody
 import okcronet.http.FormBody
 import okcronet.http.MultipartBody
 import okcronet.http.RequestBody
+import okcronet.upload.PipeUploadReader
+import okcronet.upload.UploadReader
 import okio.Buffer
 import java.io.Closeable
 import java.io.File
@@ -43,6 +45,7 @@ import java.nio.channels.FileChannel
 /** Reads framing, memory and file parts on Cronet's upload executor, including after rewind. */
 internal class MultipartUploadReader(
     body: MultipartBody,
+    override val contentLength: Long,
     private val writeTimeoutMillis: Long
 ) : UploadReader {
     private val parts = mutableListOf<UploadReader>()
@@ -125,6 +128,8 @@ internal class MultipartUploadReader(
     }
 
     private class MemoryPart(private val data: ByteBuffer) : UploadReader {
+        override val contentLength = data.remaining().toLong()
+
         override fun read(target: ByteBuffer): Int {
             if (!data.hasRemaining()) return -1
             val count = minOf(target.remaining(), data.remaining())
@@ -148,6 +153,7 @@ internal class MultipartUploadReader(
         private val descriptor: ParcelFileDescriptor? = null
     ) : UploadReader {
         private var channel: FileChannel? = null
+        override val contentLength = length
         private var remaining = length
         private var closed = false
 
@@ -203,7 +209,8 @@ internal class MultipartUploadReader(
      * producer after a partial rewind. Ordinary files and byte arrays never enter this path.
      */
     private inner class RecordedPart(body: RequestBody, private val length: Long) : UploadReader {
-        private val input = StreamingBodyReader(body, writeTimeoutMillis)
+        override val contentLength = length
+        private val input = PipeUploadReader(body, length, writeTimeoutMillis)
         private var offset = -1L
         private var recorded = 0L
         private var position = 0L

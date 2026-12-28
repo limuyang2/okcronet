@@ -112,7 +112,7 @@ internal class RealCall(
 
     override fun cancel() {
         if (!canceled.getAndSet(true)) {
-            callCronetInterceptor?.urlRequest?.cancel()
+            callCronetInterceptor?.cancel()
             timeout.exit()
         }
     }

@@ -21,18 +21,14 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package okcronet
+package okcronet.upload
 
 import okcronet.http.FileDescriptorRequestBody
-import okcronet.http.MultipartBody
 import okcronet.http.RequestBody
 import okio.Buffer
 import okio.ForwardingSink
 import okio.Pipe
 import okio.buffer
-import org.chromium.net.UploadDataProvider
-import org.chromium.net.UploadDataSink
-import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
@@ -41,82 +37,17 @@ import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-internal class StreamingUploadDataProvider(
-    body: RequestBody,
-    private val contentLength: Long,
-    writeTimeoutMillis: Long
-) : UploadDataProvider() {
-    private val reader = when (body) {
-        is MultipartBody -> MultipartUploadReader(body, writeTimeoutMillis)
-        else -> StreamingBodyReader(body, writeTimeoutMillis)
-    }
-    private var bytesRead = 0L
-
-    override fun getLength() = contentLength
-
-    override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-        val finalChunk = try {
-            require(byteBuffer.hasRemaining()) { "Empty upload buffer" }
-            val count = reader.read(byteBuffer)
-            if (contentLength == -1L) {
-                count == -1
-            } else {
-                if (count == -1) throw IOException("Expected $contentLength bytes but got $bytesRead")
-                bytesRead += count
-                // Cronet never asks for another read after the advertised length.
-                if (bytesRead > contentLength ||
-                    (bytesRead == contentLength && reader.read(ByteBuffer.allocate(1)) != -1)
-                ) {
-                    throw IOException("Upload exceeded $contentLength bytes")
-                }
-                false
-            }
-        } catch (e: Exception) {
-            closeAfterFailure(e)
-            uploadDataSink.onReadError(e)
-            return
-        }
-        uploadDataSink.onReadSucceeded(finalChunk)
-    }
-
-    override fun rewind(uploadDataSink: UploadDataSink) {
-        try {
-            reader.rewind()
-            bytesRead = 0L
-        } catch (e: Exception) {
-            closeAfterFailure(e)
-            uploadDataSink.onRewindError(e)
-            return
-        }
-        uploadDataSink.onRewindSucceeded()
-    }
-
-    fun closeAfterFailure(failure: Throwable) {
-        try {
-            close()
-        } catch (e: IOException) {
-            failure.addSuppressed(e)
-        }
-    }
-
-    override fun close() = reader.close()
-}
-
-internal interface UploadReader : Closeable {
-    /** Returns the number of bytes put into target, or -1 at EOF. */
-    fun read(target: ByteBuffer): Int
-
-    fun rewind()
-}
-
 /** The writer owns the pipe sink. Only the Cronet reader ever touches its ByteBuffer. */
-internal class StreamingBodyReader(
+internal class PipeUploadReader(
     private val body: RequestBody,
+    override val contentLength: Long,
     timeoutMillis: Long
 ) : UploadReader {
     private val pipe = Pipe(BUFFER_SIZE)
     private val pending = Buffer()
     private var writer: Future<*>? = null
+    private var remaining = contentLength
+    private var exhausted = false
 
     @Volatile
     private var closed = false
@@ -149,26 +80,43 @@ internal class StreamingBodyReader(
 
     override fun read(target: ByteBuffer): Int {
         if (closed) throw IOException("Upload closed")
+        if (exhausted) return -1
         if (writer == null) startWriter()
-        if (pending.exhausted()) {
-            try {
-                if (pipe.source.read(pending, BUFFER_SIZE) == -1L) return -1
-            } catch (e: InterruptedIOException) {
-                if (Thread.currentThread().isInterrupted) throw e
-                throw IOException("Upload timed out", TimeoutException(e.message))
-            } catch (e: IOException) {
-                val cause = failure ?: throw e
-                throw IOException("Request body write failed", cause)
-            }
+        if (pending.exhausted() && !fill()) {
+            if (remaining > 0L) throw IOException("Upload ended $remaining bytes early")
+            exhausted = true
+            return -1
         }
 
-        // Buffer.read(ByteBuffer) drains at most one Okio segment. Use all ready segments
-        // without waiting for another write if the producer is slow or explicitly flushed.
+        // A single Buffer.read() consumes at most one Okio segment.
         val start = target.position()
         while (target.hasRemaining() && !pending.exhausted()) {
             pending.read(target)
         }
-        return target.position() - start
+        val count = target.position() - start
+        if (contentLength >= 0L) {
+            remaining -= count
+            if (remaining < 0L) throw IOException("Upload exceeded $contentLength bytes")
+            // Cronet won't request another read after this block. Wait for writeTo()
+            // to return successfully and check for excess data without a probe buffer.
+            if (remaining == 0L) {
+                if (!pending.exhausted() || fill()) throw IOException("Upload exceeded $contentLength bytes")
+                exhausted = true
+            }
+        }
+        return count
+    }
+
+    private fun fill(): Boolean {
+        try {
+            return pipe.source.read(pending, BUFFER_SIZE) != -1L
+        } catch (e: InterruptedIOException) {
+            if (Thread.currentThread().isInterrupted) throw e
+            throw IOException("Upload timed out", TimeoutException(e.message))
+        } catch (e: IOException) {
+            val cause = failure ?: throw e
+            throw IOException("Request body write failed", cause)
+        }
     }
 
     override fun rewind() {

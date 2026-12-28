@@ -28,6 +28,9 @@ import okcronet.http.ByteStringRequestBody
 import okcronet.http.FileDescriptorRequestBody
 import okcronet.http.FileRequestBody
 import okcronet.http.RequestBody
+import okcronet.http.MultipartBody
+import okcronet.upload.PipeUploadReader
+import okcronet.upload.ReaderUploadDataProvider
 import okio.Buffer
 import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
@@ -72,7 +75,13 @@ class UploadDataHelper private constructor() {
                 requestBody is FileDescriptorRequestBody && contentLength >= 0 ->
                     UploadDataProviders.create(requestBody.descriptor)
                 contentLength == -1L || contentLength > IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES ->
-                    StreamingUploadDataProvider(requestBody, contentLength, writeTimeoutMillis)
+                    ReaderUploadDataProvider(
+                        if (requestBody is MultipartBody) {
+                            MultipartUploadReader(requestBody, contentLength, writeTimeoutMillis)
+                        } else {
+                            PipeUploadReader(requestBody, contentLength, writeTimeoutMillis)
+                        }
+                    )
                 else -> InMemoryRequestBodyConverter(requestBody, contentLength)
             }
         }

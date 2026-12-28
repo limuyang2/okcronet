@@ -27,6 +27,7 @@ import okcronet.http.Cookie
 import okcronet.http.Response
 import okcronet.http.setRequestBody
 import okcronet.http.toUploadDataProvider
+import okcronet.upload.ReaderUploadDataProvider
 import org.chromium.net.UrlRequest
 import java.io.IOException
 
@@ -35,6 +36,14 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
 
     @Volatile
     var urlRequest: UrlRequest? = null
+
+    @Volatile
+    private var activeUpload: ReaderUploadDataProvider? = null
+
+    internal fun cancel() {
+        activeUpload?.cancel()
+        urlRequest?.cancel()
+    }
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
@@ -91,6 +100,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
 
         val body = request.body
         val upload = body?.toUploadDataProvider(client.writeTimeoutMillis)
+        activeUpload = upload as? ReaderUploadDataProvider
         try {
             if (upload != null) urlRequestBuilder.setRequestBody(body, upload)
             val activeRequest = urlRequestBuilder.build()
@@ -103,7 +113,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         } catch (failure: Throwable) {
             // Cronet may defer provider.close() until read() returns. Wake a pending
             // pipe read even when the producer has no timeout and hasn't written yet.
-            if (upload is StreamingUploadDataProvider) upload.closeAfterFailure(failure)
+            if (upload is ReaderUploadDataProvider) upload.closeAfterFailure(failure)
             throw failure
         }
     }
