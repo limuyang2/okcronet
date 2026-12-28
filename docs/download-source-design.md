@@ -140,6 +140,8 @@ flowchart TD
 
 ### 同条件对照
 
+参见[上传与下载性能归档](performance/2026-12-28/README.md)，包含版本日志参考文案、逐轮样本及 CPU 和 GC 统计。
+
 将基线和本次 Release 字节码分别加载进隔离的 Android Debug 宿主。经由真实 Cronet、SourceCallback 和 Okio 在同一台模拟器进行 HTTP/1.1 回环。每组预热 2 轮，测量 12 轮，记录毫秒数。慢消费每 64 KiB 加入约 0.25 ms 等待，文件测试包含一次同步，四路列量取全部完成时间。逐次校验长度和 CRC32。
 
 | Cronet | 场景 | 基线 P50 | 本次 P50 | 基线 P95 | 本次 P95 |
