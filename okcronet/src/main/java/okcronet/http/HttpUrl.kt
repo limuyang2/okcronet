@@ -682,7 +682,7 @@ class HttpUrl internal constructor(
         }
 
         fun removeAllQueryParameters(name: String) = apply {
-            if (encodedQueryNamesAndValues == null) return this
+            if (encodedQueryNamesAndValues == null) return@apply
             val nameToRemove = name.canonicalize(
                 encodeSet = QUERY_COMPONENT_ENCODE_SET,
                 plusIsSpace = true
@@ -691,7 +691,7 @@ class HttpUrl internal constructor(
         }
 
         fun removeAllEncodedQueryParameters(encodedName: String) = apply {
-            if (encodedQueryNamesAndValues == null) return this
+            if (encodedQueryNamesAndValues == null) return@apply
             removeAllCanonicalQueryParameters(encodedName.canonicalize(
                 encodeSet = QUERY_COMPONENT_REENCODE_SET,
                 alreadyEncoded = true,

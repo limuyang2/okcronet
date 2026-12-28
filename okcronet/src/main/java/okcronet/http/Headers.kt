@@ -293,7 +293,7 @@ class Headers private constructor(
          */
         @RequiresApi(Build.VERSION_CODES.O)
         operator fun set(name: String, value: Instant) = apply {
-            return set(name, Date(value.toEpochMilli()))
+            set(name, Date(value.toEpochMilli()))
         }
 
         /**

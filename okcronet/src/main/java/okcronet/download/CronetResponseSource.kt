@@ -100,23 +100,27 @@ internal class CronetResponseSource(
         changed.signalAll()
     }
 
-    fun completed(buffer: ByteBuffer) = lock.withLock {
-        if (inFlight !== buffer) return
-        inFlight = null
-        if (closed || canceled != null || networkDone) return
-        buffer.flip()
-        receivedBytes += buffer.remaining()
-        ready = buffer
-        changed.signalAll()
+    fun completed(buffer: ByteBuffer) {
+        lock.withLock {
+            if (inFlight !== buffer) return
+            inFlight = null
+            if (closed || canceled != null || networkDone) return
+            buffer.flip()
+            receivedBytes += buffer.remaining()
+            ready = buffer
+            changed.signalAll()
+        }
     }
 
-    fun networkFinished(error: IOException? = null) = lock.withLock {
-        inFlight = null
-        if (networkDone) return
-        networkDone = true
-        failure = error
-        // A remote failure must wake a paused reader. Deliver the valid prefix first.
-        if (error != null) resumeLocked() else changed.signalAll()
+    fun networkFinished(error: IOException? = null) {
+        lock.withLock {
+            inFlight = null
+            if (networkDone) return
+            networkDone = true
+            failure = error
+            // A remote failure must wake a paused reader. Deliver the valid prefix first.
+            if (error != null) resumeLocked() else changed.signalAll()
+        }
     }
 
     fun networkCanceled() = stop(IOException("Request canceled"), fromNetwork = true)
