@@ -23,8 +23,8 @@
  */
 package okcronet.http
 
-import okcronet.upload.ReaderUploadDataProvider
 import okcronet.UploadDataHelper
+import okcronet.upload.UploadReaderFactory
 import okio.BufferedSource
 import okio.ByteString.Companion.decodeHex
 import okio.Options
@@ -35,7 +35,6 @@ import java.io.IOException
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.*
-import java.util.concurrent.Executors
 
 
 private val VERIFY_AS_IP_ADDRESS: Regex
@@ -190,20 +189,15 @@ fun UrlRequest.Builder.addCookie(cookies: List<Cookie>) : UrlRequest.Builder {
     return this
 }
 
-// Upload callbacks may perform disk I/O or wait for a streaming writer. Keep them off both
-// Cronet's network thread and the client threads that are waiting for response headers.
-private val uploadExecutor = Executors.newFixedThreadPool(4)
-
 fun UrlRequest.Builder.setRequestBody(body: RequestBody, writeTimeoutMillis: Long = 20_000): UrlRequest.Builder {
-    return setRequestBody(body, body.toUploadDataProvider(writeTimeoutMillis))
+    val upload = UploadReaderFactory.create(body, writeTimeoutMillis)
+    try {
+        return setUploadDataProvider(upload, upload.executor)
+    } catch (failure: Throwable) {
+        upload.closeAfterFailure(failure)
+        throw failure
+    }
 }
-
-@JvmSynthetic
-internal fun UrlRequest.Builder.setRequestBody(body: RequestBody, provider: UploadDataProvider): UrlRequest.Builder {
-    val executor = (provider as? ReaderUploadDataProvider)?.executor ?: uploadExecutor
-    return setUploadDataProvider(provider, executor)
-}
-
 
 fun RequestBody.toUploadDataProvider(writeTimeoutMillis: Long = 20_000) : UploadDataProvider {
     return UploadDataHelper.getUploadDataProvider(this, writeTimeoutMillis)

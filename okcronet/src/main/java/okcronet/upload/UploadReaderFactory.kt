@@ -28,10 +28,52 @@ import okcronet.http.ByteStringRequestBody
 import okcronet.http.FileDescriptorRequestBody
 import okcronet.http.FileRequestBody
 import okcronet.http.FormBody
+import okcronet.http.MultipartBody
 import okcronet.http.RequestBody
+import java.io.IOException
 import java.nio.ByteBuffer
 
 internal object UploadReaderFactory {
+    private const val SMALL_BODY_LIMIT = 1024L * 1024
+
+    fun create(
+        body: RequestBody,
+        writeTimeoutMillis: Long,
+        expectedLength: Long? = null
+    ): ReaderUploadDataProvider {
+        try {
+            val length = body.length()
+            if (length < -1L || expectedLength != null && expectedLength != length) {
+                throw IOException("Invalid upload length $length, expected $expectedLength")
+            }
+            val reader = directReader(body, length) ?: when {
+                body is MultipartBody -> MultipartUploadReader(body, length, writeTimeoutMillis)
+                length == 0L -> MemoryUploadReader(ByteBuffer.allocate(0))
+                else -> {
+                    val pipe = PipeUploadReader(body, length, writeTimeoutMillis)
+                    if (length in 1..SMALL_BODY_LIMIT) BufferedUploadReader(pipe) else pipe
+                }
+            }
+            return ReaderUploadDataProvider(reader, reader is MemoryUploadReader)
+        } catch (failure: Throwable) {
+            // Readers open files and start writers lazily. During construction only the
+            // caller's transferred descriptors (including unvisited parts) need closing.
+            closeDescriptors(body, failure)
+            throw failure
+        }
+    }
+
+    private fun closeDescriptors(body: RequestBody, failure: Throwable) {
+        when (body) {
+            is FileDescriptorRequestBody -> try {
+                body.descriptor.close()
+            } catch (e: IOException) {
+                failure.addSuppressed(e)
+            }
+            is MultipartBody -> body.parts.forEach { closeDescriptors(it.body, failure) }
+        }
+    }
+
     fun directReader(body: RequestBody, length: Long, releaseFileAtEof: Boolean = false): UploadReader? =
         when (body) {
             is ByteArrayRequestBody -> MemoryUploadReader(

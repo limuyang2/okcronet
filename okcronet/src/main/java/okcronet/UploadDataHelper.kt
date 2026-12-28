@@ -24,99 +24,14 @@
 package okcronet
 
 import okcronet.http.RequestBody
-import okcronet.http.MultipartBody
-import okcronet.upload.BufferedUploadReader
-import okcronet.upload.PipeUploadReader
-import okcronet.upload.ReaderUploadDataProvider
-import okcronet.upload.MemoryUploadReader
 import okcronet.upload.UploadReaderFactory
-import okio.Buffer
 import org.chromium.net.UploadDataProvider
-import org.chromium.net.UploadDataSink
-import org.chromium.net.apihelpers.UploadDataProviders
-import java.io.IOException
-import java.nio.ByteBuffer
 
-/**
- * 提供 Cronet 的 [UploadDataProvider]，用于将 RequestBody 进行上传。
- *
- * Provide Cronet's [UploadDataProvider] for uploading RequestBody.
- */
+/** Builds a fresh Cronet provider for each upload. The caller owns the returned provider. */
 class UploadDataHelper private constructor() {
-
     companion object {
-
-        private const val IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES = 1024L * 1024
-
-        /**
-         * 生成并获取 [UploadDataProvider]
-         *
-         * Generate and get [UploadDataProvider].
-         *
-         * @param requestBody 请求对象
-         * @param writeTimeoutMillis 写入超时时间
-         * @return
-         */
         fun getUploadDataProvider(
             requestBody: RequestBody, writeTimeoutMillis: Long
-        ): UploadDataProvider {
-            val contentLength = requestBody.length()
-            val direct = UploadReaderFactory.directReader(requestBody, contentLength)
-            if (direct != null) return ReaderUploadDataProvider(direct, direct is MemoryUploadReader)
-            if (requestBody is MultipartBody) {
-                return if (contentLength in 0..IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES) {
-                    InMemoryRequestBodyConverter(requestBody, contentLength)
-                } else {
-                    ReaderUploadDataProvider(MultipartUploadReader(requestBody, contentLength, writeTimeoutMillis))
-                }
-            }
-            val input = PipeUploadReader(requestBody, contentLength, writeTimeoutMillis)
-            return ReaderUploadDataProvider(
-                if (contentLength in 1..IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES) BufferedUploadReader(input)
-                else input
-            )
-        }
-
-        /**
-         * 在内存中实现的，将 okio 数据流的 [RequestBody] 转换为 Cronet 的 [UploadDataProvider]。
-         *
-         * 此策略不应用于大型请求 (以及长度不上限的请求)，以避免OOM问题。
-         */
-        private class InMemoryRequestBodyConverter(
-            private val requestBody: RequestBody,
-            private val contentLength: Long
-        ) : UploadDataProvider() {
-
-            private var provider: UploadDataProvider? = null
-
-            override fun getLength(): Long = contentLength
-
-            @Throws(IOException::class)
-            override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
-                var delegate = provider
-                if (delegate == null) {
-                    val buffer = Buffer()
-                    requestBody.writeTo(buffer)
-                    if (buffer.size != contentLength) {
-                        uploadDataSink.onReadError(
-                            IOException("Expected $contentLength bytes but got ${buffer.size}")
-                        )
-                        return
-                    }
-                    delegate = UploadDataProviders.create(buffer.readByteArray())
-                    provider = delegate
-                }
-                delegate.read(uploadDataSink, byteBuffer)
-            }
-
-            override fun rewind(uploadDataSink: UploadDataSink) {
-                provider?.rewind(uploadDataSink) ?: uploadDataSink.onRewindSucceeded()
-            }
-
-            override fun close() {
-                provider?.close()
-            }
-        }
+        ): UploadDataProvider = UploadReaderFactory.create(requestBody, writeTimeoutMillis)
     }
 }
-

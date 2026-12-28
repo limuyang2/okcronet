@@ -4,6 +4,7 @@ import android.os.ParcelFileDescriptor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import okcronet.http.MultipartBody
+import okcronet.http.RequestBody
 import okcronet.http.RequestBody.Companion.toRequestBody
 import okcronet.http.toUploadDataProvider
 import okio.Buffer
@@ -12,14 +13,97 @@ import org.chromium.net.UploadDataSink
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 
 @RunWith(AndroidJUnit4::class)
 class FileDescriptorUploadTest {
+    @Test
+    fun closeBeforeRead_releasesEmptyFileAndUnvisitedParts() {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val file = File.createTempFile("unread", ".bin", cache)
+        try {
+            for (multipart in listOf(false, true)) {
+                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val fd = pfd.fileDescriptor
+                val body = if (multipart) {
+                    MultipartBody.Builder().addFormDataPart("key", "value")
+                        .addFormDataPart("empty", "zero", pfd.toRequestBody()).build()
+                } else {
+                    pfd.toRequestBody()
+                }
+                val provider = body.toUploadDataProvider()
+                provider.close()
+                provider.close()
+                assertFalse(fd.valid())
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun creationFailure_closesEvenUnvisitedDescriptors() {
+        val (reader, writer) = ParcelFileDescriptor.createPipe()
+        val fd = reader.fileDescriptor
+        writer.close()
+        val failure = object : RequestBody() {
+            override fun contentType() = null
+            override fun length(): Long = throw IOException("unknown source")
+            override fun writeTo(sink: okio.BufferedSink) = error("unexpected write")
+        }
+        val body = MultipartBody.Builder()
+            .addFormDataPart("first", null, failure)
+            .addFormDataPart("second", null, reader.toRequestBody())
+            .build()
+        assertThrows(IOException::class.java) { body.toUploadDataProvider() }
+        assertFalse(fd.valid())
+    }
+
+    @Test
+    fun nestedFiles_rewindChecksIdentityAfterCrossingOpenFileBudget() {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val dir = File(cache, "files-${System.nanoTime()}").apply { check(mkdir()) }
+        try {
+            val paths = List(12) { i -> File(dir, "p$i").apply { writeBytes(ByteArray(8192) { i.toByte() }) } }
+            val nested = MultipartBody.Builder()
+            paths.drop(6).forEach { nested.addFormDataPart("n", it.name, it.toRequestBody()) }
+            val outer = MultipartBody.Builder()
+            paths.take(6).forEach { outer.addFormDataPart("o", it.name, it.toRequestBody()) }
+            val body = outer.addFormDataPart("nested", null, nested.build()).build()
+            val expected = Buffer().apply { body.writeTo(this) }.readByteArray()
+            body.toUploadDataProvider().use { provider ->
+                fun readAll(): ByteArray {
+                    val result = Buffer()
+                    val buffer = ByteBuffer.allocateDirect(4096)
+                    while (result.size < provider.length) {
+                        buffer.clear()
+                        provider.read(TestSink(), buffer)
+                        assertTrue(buffer.position() > 0)
+                        buffer.flip()
+                        result.write(buffer)
+                    }
+                    return result.readByteArray()
+                }
+                assertArrayEquals(expected, readAll())
+                provider.rewind(TestSink())
+                assertArrayEquals(expected, readAll())
+                val replacement = File(dir, "replacement").apply { writeBytes(ByteArray(8192)) }
+                assertTrue(replacement.renameTo(paths.last()))
+                provider.rewind(TestSink())
+                val error = assertThrows(AssertionError::class.java) { readAll() }
+                assertTrue(error.cause is IOException)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun multipart_rewindsRegularDescriptorAndOneShotPipe() {
         val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir

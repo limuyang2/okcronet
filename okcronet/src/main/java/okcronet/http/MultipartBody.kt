@@ -66,8 +66,12 @@ class MultipartBody internal constructor(
                 framing.clear()
                 return -1L
             }
+            if (length < 0 || length > Long.MAX_VALUE - bodyBytes) {
+                throw IOException("Invalid multipart length")
+            }
             bodyBytes += length
         }
+        if (framing.size > Long.MAX_VALUE - bodyBytes) throw IOException("Multipart too large")
         contentLength = bodyBytes + framing.size
         framing.clear()
         return contentLength

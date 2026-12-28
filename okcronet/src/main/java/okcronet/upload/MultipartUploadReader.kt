@@ -21,17 +21,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package okcronet
+package okcronet.upload
 
 import okcronet.http.FileRequestBody
 import okcronet.http.MultipartBody
 import okcronet.http.RequestBody
-import okcronet.upload.MemoryUploadReader
-import okcronet.upload.PipeUploadReader
-import okcronet.upload.ReplayStore
-import okcronet.upload.ReplayUploadReader
-import okcronet.upload.UploadReader
-import okcronet.upload.UploadReaderFactory
 import okio.Buffer
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -46,6 +40,10 @@ internal class MultipartUploadReader(
     private var index = 0
     private val fileCount = body.pathFileCount()
     private var fileIndex = 0
+    private val replay = ReplayStore()
+
+    @Volatile
+    private var closed = false
 
     private fun MultipartBody.pathFileCount(): Int = parts.sumOf {
         when (val part = it.body) {
@@ -54,14 +52,22 @@ internal class MultipartUploadReader(
             else -> 0
         }
     }
-    private val replay = ReplayStore()
-    @Volatile
-    private var closed = false
 
     init {
         val framing = Buffer()
         append(body, framing)
         drainFraming(framing)
+
+        var total = 0L
+        for (part in parts) {
+            if (part.contentLength == -1L) {
+                total = -1L
+                break
+            }
+            if (part.contentLength > Long.MAX_VALUE - total) throw IOException("Multipart too large")
+            total += part.contentLength
+        }
+        if (total != contentLength) throw IOException("Multipart length changed")
     }
 
     private fun append(multipart: MultipartBody, framing: Buffer) {
@@ -69,6 +75,7 @@ internal class MultipartUploadReader(
             if (body is MultipartBody) {
                 append(body, framing)
             } else {
+                if (length < -1L) throw IOException("Invalid multipart length: $length")
                 drainFraming(framing)
                 if (body is FileRequestBody) fileIndex++
                 val releaseAtEof = fileCount > MAX_OPEN_FILES && fileIndex >= MAX_OPEN_FILES
