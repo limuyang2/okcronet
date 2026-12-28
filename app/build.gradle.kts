@@ -1,10 +1,15 @@
 plugins {
     alias(libs.plugins.androidApplication)
+    alias(libs.plugins.kotlinCompose)
 }
 
 android {
     namespace = "io.github.limuyang2.okcronet"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "io.github.limuyang2.okcronet"
@@ -33,7 +38,7 @@ android {
         jvmToolchain(21)
     }
     buildFeatures {
-        viewBinding = true
+        compose = true
     }
 
     // Only the opt-in loopback suite needs HTTP on 127.0.0.1.
@@ -47,20 +52,27 @@ android {
 }
 
 dependencies {
-
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.appcompat)
-    implementation(libs.material)
-    implementation(libs.androidx.activity)
-    implementation(libs.androidx.constraintlayout)
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.ktx)
+    implementation(libs.kotlinx.coroutines.android)
+
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.squareup.okio)
-
     implementation(project(":okcronet"))
+    implementation(libs.cronet.api)
+    implementation(libs.cronet.bundled)
 
-    implementation("org.chromium.net:cronet:500.1.0")
-    implementation("org.chromium.net:cronet-bundled:500.1.0")
+    testImplementation(libs.junit)
+    // Kept for library-level FileDescriptorUploadTest and opt-in uploadTest loopback suite.
+    androidTestImplementation(libs.androidx.junit)
 }
