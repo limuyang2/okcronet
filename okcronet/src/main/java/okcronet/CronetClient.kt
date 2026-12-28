@@ -57,9 +57,6 @@ class CronetClient private constructor(
     val dispatcher: Dispatcher = Dispatcher()
 ) : Call.Factory {
 
-    init {
-        this
-    }
 
     override fun newCall(request: Request): Call = RealCall(this, request)
 
