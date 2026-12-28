@@ -75,4 +75,5 @@ dependencies {
     testImplementation(libs.junit)
     // Kept for library-level FileDescriptorUploadTest and opt-in uploadTest loopback suite.
     androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.runner)
 }

@@ -30,6 +30,7 @@ enum class UploadMode(val label: String) {
 enum class TransferStatus(val label: String) {
     Idle("就绪"),
     Running("进行中"),
+    Pausing("正在暂停"),
     Paused("已暂停"),
     Completed("已完成"),
     Canceled("已取消"),
@@ -98,8 +99,13 @@ data class DownloadUiState(
     val negotiatedProtocol: String = "",
     val elapsedMs: Long = 0L,
     val savedFilePath: String? = null,
+    val resumeHint: String? = null,
     val errorMessage: String? = null,
 ) {
+    val isActive: Boolean
+        get() = status == TransferStatus.Running || status == TransferStatus.Pausing ||
+            status == TransferStatus.Paused
+
     val progress: Float?
         get() = if (totalBytes > 0L) {
             (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)

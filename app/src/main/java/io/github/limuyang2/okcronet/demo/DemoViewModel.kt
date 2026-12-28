@@ -13,16 +13,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okcronet.Call
 import okcronet.CronetClient
-import okcronet.DownloadControl
 import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody.Companion.toRequestBody
 import org.chromium.net.RequestFinishedInfo
 import java.io.File
-import java.io.IOException
 import java.util.Date
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -47,7 +46,6 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
     val logs: StateFlow<List<RequestLogEntry>> = _logs.asStateFlow()
 
     private val requestSeq = AtomicLong(0L)
-    private val downloadSeq = AtomicLong(0L)
     private val uploadSeq = AtomicLong(0L)
 
     @Volatile
@@ -55,9 +53,7 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
     private var requestJob: Job? = null
 
     @Volatile
-    private var activeDownloadCall: Call? = null
-    @Volatile
-    private var activeDownloadControl: DownloadControl? = null
+    private var download: DemoDownload? = null
     private var downloadJob: Job? = null
 
     @Volatile
@@ -245,187 +241,110 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDownloadUrl(url: String) {
-        _downloadState.update { it.copy(url = url, errorMessage = null) }
+        _downloadState.update { if (it.isActive) it else it.copy(url = url, errorMessage = null) }
     }
 
     fun selectDownloadPreset(preset: DownloadPreset) {
-        _downloadState.update { it.copy(url = preset.url, errorMessage = null) }
+        updateDownloadUrl(preset.url)
     }
 
     fun startDownload() {
-        val targetUrl = _downloadState.value.url.trim()
-        if (targetUrl.isEmpty()) {
+        val current = _downloadState.value
+        if (current.isActive) return
+        val url = current.url.trim()
+        if (url.isEmpty()) {
             _downloadState.update { it.copy(errorMessage = "请输入下载地址") }
             return
         }
 
-        cancelDownload(resetToIdle = false)
-        val token = downloadSeq.incrementAndGet()
+        val client = CronetClient.Builder(cronetEngine)
+            .setCallTimeoutMillis(0L)
+            .setReadTimeoutMillis(15_000L)
+            .addInterceptor(LogInterceptor(previewByteLimit = 0L, onCaptured = ::appendLog))
+            .build()
+        val target = File(getApplication<Application>().cacheDir, resolveDownloadFileName(url))
+        val task = DemoDownload(client, url, target)
+        download = task
+        _downloadState.value = DownloadUiState(url = url)
+        runDownload(task)
+    }
+
+    private fun runDownload(task: DemoDownload) {
+        val previous = downloadJob
         _downloadState.update {
-            it.copy(
-                status = TransferStatus.Running,
-                canPause = false,
-                downloadedBytes = 0L,
-                totalBytes = -1L,
-                receivedBytes = 0L,
-                deliveredBytes = 0L,
-                speedBytesPerSec = 0.0,
-                negotiatedProtocol = "",
-                elapsedMs = 0L,
-                savedFilePath = null,
-                errorMessage = null,
-            )
+            it.copy(status = TransferStatus.Running, canPause = false, resumeHint = null)
         }
-
-        downloadJob = viewModelScope.launch(Dispatchers.IO) {
-            val startNanos = System.nanoTime()
-            var lastTickNanos = startNanos
-            var lastTickBytes = 0L
-            val fileName = resolveDownloadFileName(targetUrl)
-            val targetFile = File(getApplication<Application>().cacheDir, fileName)
-            var call: Call? = null
-
+        downloadJob = viewModelScope.launch {
+            previous?.join()
+            if (download !== task) return@launch
             try {
-                val client = CronetClient.Builder(cronetEngine)
-                    .setCallTimeoutMillis(0L)
-                    .setReadTimeoutMillis(15_000L)
-                    .addInterceptor(LogInterceptor(previewByteLimit = 0L, onCaptured = ::appendLog))
-                    .build()
-
-                val request = Request.Builder()
-                    .url(targetUrl)
-                    .disableCache()
-                    .downloadProgress(metricsExecutor, 80L) { _, progress ->
-                        if (downloadSeq.get() != token) return@downloadProgress
-                        val now = System.nanoTime()
-                        val deltaNanos = (now - lastTickNanos).coerceAtLeast(1L)
-                        val deltaBytes = (progress.downloadedBytes - lastTickBytes).coerceAtLeast(0L)
-                        val instantSpeed = if (deltaNanos >= 150_000_000L) {
-                            lastTickNanos = now
-                            lastTickBytes = progress.downloadedBytes
-                            deltaBytes * 1_000_000_000.0 / deltaNanos
-                        } else {
-                            _downloadState.value.speedBytesPerSec
-                        }
-                        val control = activeDownloadControl
+                val result = withContext(Dispatchers.IO) {
+                    task.run { progress ->
                         _downloadState.update { state ->
-                            state.copy(
-                                downloadedBytes = progress.downloadedBytes,
-                                totalBytes = progress.totalBytes,
-                                receivedBytes = control?.receivedBytes ?: state.receivedBytes,
-                                deliveredBytes = control?.deliveredBytes ?: state.deliveredBytes,
-                                speedBytesPerSec = if (state.status == TransferStatus.Paused) 0.0 else instantSpeed,
-                                elapsedMs = (now - startNanos) / 1_000_000L,
-                            )
+                            if (download === task && state.status == TransferStatus.Running) progress else state
                         }
                     }
-                    .build()
-
-                call = client.newCall(request)
-                activeDownloadCall = call
-
-                call.execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IOException("HTTP ${response.code} ${response.message}")
-                    }
-
-                    val control = response.downloadControl
-                    activeDownloadControl = control
-                    if (downloadSeq.get() == token) {
-                        _downloadState.update {
-                            it.copy(
-                                canPause = control != null,
-                                negotiatedProtocol = response.negotiatedProtocol.orEmpty()
-                                    .ifBlank { "http/1.1" },
-                            )
-                        }
-                    }
-
-                    val body = checkNotNull(response.body) { "Empty response body" }
-                    targetFile.outputStream().use { output ->
-                        body.byteStream().copyTo(output, bufferSize = 16 * 1024)
-                    }
-
-                    if (downloadSeq.get() != token) return@use
-                    val totalElapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
-                    val finalSize = targetFile.length()
-                    _downloadState.update { state ->
-                        state.copy(
-                            status = TransferStatus.Completed,
-                            canPause = false,
-                            downloadedBytes = finalSize,
-                            totalBytes = if (state.totalBytes > 0L) state.totalBytes else finalSize,
-                            receivedBytes = control?.receivedBytes ?: finalSize,
-                            deliveredBytes = control?.deliveredBytes ?: finalSize,
-                            speedBytesPerSec = if (totalElapsedMs > 0L) {
-                                finalSize * 1000.0 / totalElapsedMs
-                            } else {
-                                0.0
-                            },
-                            elapsedMs = totalElapsedMs,
-                            savedFilePath = targetFile.name,
-                            errorMessage = null,
-                        )
-                    }
+                }
+                if (download === task) {
+                    if (result.status == TransferStatus.Completed) download = null
+                    _downloadState.value = result
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
-                if (downloadSeq.get() != token) return@launch
-                val canceled = call?.isCanceled == true
-                _downloadState.update { state ->
-                    state.copy(
-                        status = if (canceled) TransferStatus.Canceled else TransferStatus.Failed,
+            } catch (e: Exception) {
+                if (download !== task) return@launch
+                download = null
+                _downloadState.update {
+                    it.copy(
+                        status = TransferStatus.Failed,
                         canPause = false,
                         speedBytesPerSec = 0.0,
-                        errorMessage = if (canceled) null else (e.message ?: e.javaClass.simpleName),
+                        errorMessage = e.message ?: e.javaClass.simpleName,
                     )
                 }
-            } finally {
-                if (activeDownloadCall === call) {
-                    activeDownloadControl = null
-                    activeDownloadCall = null
-                }
+                withContext(Dispatchers.IO) { task.discard() }
             }
         }
     }
 
     fun toggleDownloadPause() {
-        val control = activeDownloadControl ?: return
-        if (control.isPaused) {
-            if (control.resume()) {
-                _downloadState.update { it.copy(status = TransferStatus.Running) }
-            }
-        } else {
-            if (control.pause()) {
+        val task = download ?: return
+        val current = _downloadState.value
+        if (!current.canPause) return
+        when (current.status) {
+            TransferStatus.Running -> {
                 _downloadState.update {
-                    it.copy(
-                        status = TransferStatus.Paused,
-                        speedBytesPerSec = 0.0,
-                        receivedBytes = control.receivedBytes,
-                        deliveredBytes = control.deliveredBytes,
-                    )
+                    it.copy(status = TransferStatus.Pausing, canPause = false, speedBytesPerSec = 0.0)
                 }
+                task.stop()
             }
+            TransferStatus.Paused -> {
+                task.resume()
+                runDownload(task)
+            }
+            else -> Unit
         }
     }
 
     fun cancelDownload(resetToIdle: Boolean = false) {
-        downloadSeq.incrementAndGet()
-        activeDownloadCall?.cancel()
-        activeDownloadCall = null
-        activeDownloadControl = null
-        downloadJob?.cancel()
-        downloadJob = null
-        if (resetToIdle) {
-            _downloadState.update {
-                it.copy(status = TransferStatus.Idle, canPause = false, speedBytesPerSec = 0.0)
+        val task = download
+        download = null
+        if (task != null) {
+            task.stop()
+            val previous = downloadJob
+            downloadJob = viewModelScope.launch(Dispatchers.IO) {
+                previous?.join()
+                task.discard()
             }
-        } else if (_downloadState.value.status == TransferStatus.Running ||
-            _downloadState.value.status == TransferStatus.Paused
-        ) {
-            _downloadState.update {
-                it.copy(status = TransferStatus.Canceled, canPause = false, speedBytesPerSec = 0.0)
+        }
+        _downloadState.update {
+            when {
+                resetToIdle -> DownloadUiState(url = it.url)
+                it.isActive -> it.copy(
+                    status = TransferStatus.Canceled, canPause = false,
+                    speedBytesPerSec = 0.0, resumeHint = null,
+                )
+                else -> it
             }
         }
     }

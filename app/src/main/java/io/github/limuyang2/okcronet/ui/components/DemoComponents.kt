@@ -122,7 +122,7 @@ fun TransferStatusPill(
     val colors = when (status) {
         TransferStatus.Idle -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
         TransferStatus.Running -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
-        TransferStatus.Paused -> if (darkTheme) {
+        TransferStatus.Pausing, TransferStatus.Paused -> if (darkTheme) {
             StatusPalette.WarningContainerDark to StatusPalette.WarningDark
         } else {
             StatusPalette.WarningContainerLight to StatusPalette.WarningLight

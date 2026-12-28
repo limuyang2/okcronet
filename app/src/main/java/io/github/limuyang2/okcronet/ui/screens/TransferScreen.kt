@@ -149,7 +149,7 @@ private fun DownloadPanel(
     onTogglePause: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val isActive = state.status == TransferStatus.Running || state.status == TransferStatus.Paused
+    val isActive = state.isActive
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(
@@ -160,6 +160,7 @@ private fun DownloadPanel(
         ) {
             DefaultDownloadPresets.forEach { preset ->
                 SuggestionChip(
+                    enabled = !isActive,
                     onClick = { onPresetSelected(preset) },
                     label = { Text(preset.label) },
                 )
@@ -173,7 +174,7 @@ private fun DownloadPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "流式下载与短暂停",
+                    text = "下载与断点续传",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -288,7 +289,13 @@ private fun DownloadPanel(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (paused) "继续下载" else "暂停下载")
+                        Text(
+                            when (state.status) {
+                                TransferStatus.Pausing -> "正在暂停"
+                                TransferStatus.Paused -> "继续下载"
+                                else -> "暂停下载"
+                            }
+                        )
                     }
                     OutlinedButton(
                         onClick = onCancel,
@@ -320,6 +327,14 @@ private fun DownloadPanel(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("开始下载测试")
                 }
+            }
+
+            state.resumeHint?.let { hint ->
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             state.savedFilePath?.let { fileName ->
