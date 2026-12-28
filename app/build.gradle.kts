@@ -1,16 +1,15 @@
 plugins {
     alias(libs.plugins.androidApplication)
-    alias(libs.plugins.jetbrainsKotlinAndroid)
 }
 
 android {
     namespace = "io.github.limuyang2.okcronet"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "io.github.limuyang2.okcronet"
-        minSdk = 21
-        targetSdk = 35
+        minSdk = 24
+        targetSdk = 37
         versionCode = 1
         versionName = "1.0"
 
@@ -53,7 +52,6 @@ dependencies {
 
     implementation(project(":okcronet"))
 
-    implementation("org.chromium.net:cronet-api:119.6045.31")
-    implementation("org.chromium.net:cronet-common:119.6045.31")
-    implementation("org.chromium.net:cronet-embedded:119.6045.31")
+    implementation("org.chromium.net:cronet:500.1.0")
+    implementation("org.chromium.net:cronet-bundled:500.1.0")
 }

@@ -13,7 +13,6 @@ import okcronet.CronetClient
 import okcronet.http.Request
 import org.chromium.net.CronetEngine
 import org.chromium.net.RequestFinishedInfo
-import org.chromium.net.impl.NativeCronetEngineBuilderImpl
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -29,14 +28,11 @@ class MainActivity : AppCompatActivity() {
             httpCacheDir.mkdir()
         }
 
-        CronetEngine.Builder(
-            NativeCronetEngineBuilderImpl(this.applicationContext)
-        )
+        CronetEngine.Builder(this.applicationContext)
             .setStoragePath(httpCacheDir.absolutePath)
             .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISABLED, 1048576)
             .enableHttp2(true)
             .enableQuic(true)
-            .setThreadPriority(-1)
             .enableBrotli(true)
             .build()
     }

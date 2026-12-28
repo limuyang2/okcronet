@@ -1,22 +1,21 @@
 [versions]
-agp = "8.11.1"
-annotationVersion = "1.9.1"
-cronetApi = "119.6045.31"
-kotlin = "2.2.0"
-coreKtx = "1.16.0"
+agp = "9.5.3"
+annotationVersion = "1.11.0"
+cronetApi = "500.1.0"
+coreKtx = "1.20.0"
 junit = "4.13.2"
 junitVersion = "1.3.0"
 espressoCore = "3.7.0"
-appcompat = "1.7.1"
-material = "1.12.0"
-activity = "1.10.1"
-constraintlayout = "2.2.1"
-okioVersion = "3.16.0"
+appcompat = "1.8.0"
+material = "1.14.0"
+activity = "1.13.1"
+constraintlayout = "2.2.2"
+okioVersion = "3.19.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 annotation = { module = "androidx.annotation:annotation", version.ref = "annotationVersion" }
-cronet-api = { module = "org.chromium.net:cronet-api", version.ref = "cronetApi" }
+cronet-api = { module = "org.chromium.net:cronet", version.ref = "cronetApi" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
@@ -28,6 +27,5 @@ squareup-okio = { module = "com.squareup.okio:okio", version.ref = "okioVersion"
 
 [plugins]
 androidApplication = { id = "com.android.application", version.ref = "agp" }
-jetbrainsKotlinAndroid = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 androidLibrary = { id = "com.android.library", version.ref = "agp" }
 
