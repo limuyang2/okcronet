@@ -58,29 +58,32 @@ class MultipartBody internal constructor(
     override fun contentType(): MediaType = contentType
 
     override fun length(): Long {
-        if (contentLength == -1L) {
-            contentLength = writeOrCountBytes(null)
+        if (contentLength != -1L) return contentLength
+        val framing = Buffer()
+        var bodyBytes = 0L
+        writeParts(framing) { _, length ->
+            if (length == -1L) {
+                framing.clear()
+                return -1L
+            }
+            bodyBytes += length
         }
+        contentLength = bodyBytes + framing.size
+        framing.clear()
         return contentLength
     }
 
     override fun writeTo(sink: BufferedSink) {
-        writeOrCountBytes(sink)
+        writeParts(sink) { body, _ -> body.writeTo(sink) }
     }
 
+    // Use the same wire format for counting, writing to Okio, and preparing a Cronet upload.
     @Throws(IOException::class)
-    private fun writeOrCountBytes(bufferedSink: BufferedSink?): Long {
-        val countBytes = bufferedSink == null
-
-        var sink = bufferedSink
-        var byteCount = 0L
-
-        var byteCountBuffer: Buffer? = null
-        if (countBytes) {
-            byteCountBuffer = Buffer()
-            sink = byteCountBuffer
-        }
-
+    @JvmSynthetic
+    internal inline fun writeParts(
+        sink: BufferedSink,
+        writePart: (RequestBody, Long) -> Unit
+    ) {
         for (element in parts) {
             val headers = element.headers
             val body = element.body
@@ -110,20 +113,10 @@ class MultipartBody internal constructor(
                 sink.writeUtf8("Content-Length: ")
                     .writeDecimalLong(contentLength)
                     .write(CRLF)
-            } else if (countBytes) {
-                // We can't measure the body's size without the sizes of its components.
-                byteCountBuffer!!.clear()
-                return -1L
             }
 
             sink.write(CRLF)
-
-            if (countBytes) {
-                byteCount += contentLength
-            } else {
-                body.writeTo(sink)
-            }
-
+            writePart(body, contentLength)
             sink.write(CRLF)
         }
 
@@ -131,13 +124,6 @@ class MultipartBody internal constructor(
         sink.write(boundaryByteString)
         sink.write(DASHDASH)
         sink.write(CRLF)
-
-        if (countBytes) {
-            byteCount += byteCountBuffer!!.size
-            byteCountBuffer.clear()
-        }
-
-        return byteCount
     }
 
     class Builder @JvmOverloads constructor(boundary: String = UUID.randomUUID().toString()) {
@@ -177,7 +163,7 @@ class MultipartBody internal constructor(
         /** Assemble the specified parts into a request body. */
         fun build(): MultipartBody {
             check(parts.isNotEmpty()) { "Multipart body must have at least one part." }
-            return MultipartBody(boundary, type, Collections.unmodifiableList(parts))
+            return MultipartBody(boundary, type, Collections.unmodifiableList(parts.toList()))
         }
     }
 

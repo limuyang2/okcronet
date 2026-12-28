@@ -53,20 +53,9 @@ abstract class RequestBody {
             return FileRequestBody(this, contentType)
         }
 
-        fun ParcelFileDescriptor.toRequestBody(contentType: MediaType? = null): RequestBody {
-            val inputStream = ParcelFileDescriptor.AutoCloseInputStream(this)
-
-            return object : RequestBody() {
-
-                override fun contentType() = contentType
-
-                override fun length() = this@toRequestBody.statSize
-
-                override fun writeTo(sink: BufferedSink) {
-                    sink.writeAll(inputStream.source())
-                }
-            }
-        }
+        /** Transfers ownership of this descriptor to the upload. */
+        fun ParcelFileDescriptor.toRequestBody(contentType: MediaType? = null): RequestBody =
+            FileDescriptorRequestBody(this, contentType)
 
         fun String.toRequestBody(contentType: MediaType? = null): RequestBody {
             var charset: Charset = Charsets.UTF_8
@@ -84,17 +73,8 @@ abstract class RequestBody {
             return bytes.toRequestBody(finalContentType, 0, bytes.size)
         }
 
-        fun ByteString.toRequestBody(contentType: MediaType? = null): RequestBody {
-            return object : RequestBody() {
-                override fun contentType() = contentType
-
-                override fun length() = size.toLong()
-
-                override fun writeTo(sink: BufferedSink) {
-                    sink.write(this@toRequestBody)
-                }
-            }
-        }
+        fun ByteString.toRequestBody(contentType: MediaType? = null): RequestBody =
+            ByteStringRequestBody(this, contentType)
 
         fun ByteArray.toRequestBody(
             contentType: MediaType? = null,
@@ -102,17 +82,49 @@ abstract class RequestBody {
             byteCount: Int = size
         ): RequestBody {
             checkOffsetAndCount(size.toLong(), offset.toLong(), byteCount.toLong())
-            return object : RequestBody() {
-                override fun contentType() = contentType
-
-                override fun length() = byteCount.toLong()
-
-                override fun writeTo(sink: BufferedSink) {
-                    sink.write(this@toRequestBody, offset, byteCount)
-                }
-            }
+            return ByteArrayRequestBody(this, offset, byteCount, contentType)
         }
+    }
+}
 
+internal class ByteArrayRequestBody(
+    val bytes: ByteArray,
+    val offset: Int,
+    val byteCount: Int,
+    private val contentType: MediaType?
+) : RequestBody() {
+    override fun contentType() = contentType
+
+    override fun length() = byteCount.toLong()
+
+    override fun writeTo(sink: BufferedSink) {
+        sink.write(bytes, offset, byteCount)
+    }
+}
+
+internal class ByteStringRequestBody(
+    val bytes: ByteString,
+    private val contentType: MediaType?
+) : RequestBody() {
+    override fun contentType() = contentType
+
+    override fun length() = bytes.size.toLong()
+
+    override fun writeTo(sink: BufferedSink) {
+        sink.write(bytes)
+    }
+}
+
+internal class FileDescriptorRequestBody(
+    val descriptor: ParcelFileDescriptor,
+    private val contentType: MediaType?
+) : RequestBody() {
+    override fun contentType() = contentType
+
+    override fun length() = descriptor.statSize
+
+    override fun writeTo(sink: BufferedSink) {
+        ParcelFileDescriptor.AutoCloseInputStream(descriptor).source().use { sink.writeAll(it) }
     }
 }
 

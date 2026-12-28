@@ -35,6 +35,7 @@ import java.io.IOException
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.*
+import java.util.concurrent.Executors
 
 
 private val VERIFY_AS_IP_ADDRESS: Regex
@@ -189,8 +190,21 @@ fun UrlRequest.Builder.addCookie(cookies: List<Cookie>) : UrlRequest.Builder {
     return this
 }
 
+// Upload callbacks may perform disk I/O or wait for a streaming writer. Keep them off both
+// Cronet's network thread and the client threads that are waiting for response headers.
+private val uploadExecutor = Executors.newFixedThreadPool(4)
+
 fun UrlRequest.Builder.setRequestBody(body: RequestBody, writeTimeoutMillis: Long = 20_000): UrlRequest.Builder {
-    return setUploadDataProvider(body.toUploadDataProvider(writeTimeoutMillis), DirectExecutor.INSTANCE)
+    return setRequestBody(body, body.toUploadDataProvider(writeTimeoutMillis))
+}
+
+@JvmSynthetic
+internal fun UrlRequest.Builder.setRequestBody(body: RequestBody, provider: UploadDataProvider): UrlRequest.Builder {
+    val executor = when (body) {
+        is ByteArrayRequestBody, is ByteStringRequestBody -> DirectExecutor.INSTANCE
+        else -> uploadExecutor
+    }
+    return setUploadDataProvider(provider, executor)
 }
 
 

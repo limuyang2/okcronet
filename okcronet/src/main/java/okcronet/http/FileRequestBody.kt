@@ -24,7 +24,6 @@
 package okcronet.http
 
 import okio.BufferedSink
-import okio.buffer
 import okio.source
 import java.io.File
 
@@ -34,16 +33,13 @@ import java.io.File
  * @description
  */
 class FileRequestBody(
-    private val file: File,
+    internal val file: File,
     private val contentType: MediaType? = null
 ) : RequestBody() {
-
-    private var buffer = file.source().buffer()
 
     override fun contentType(): MediaType? = contentType
 
     override fun length(): Long = file.length()
-
 
     override fun writeTo(sink: BufferedSink) {
         file.source().use { source -> sink.writeAll(source) }

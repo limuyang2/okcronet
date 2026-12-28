@@ -25,12 +25,15 @@ package okcronet
 
 import okcronet.http.Cookie
 import okcronet.http.Response
+import okcronet.http.setRequestBody
+import okcronet.http.toUploadDataProvider
 import org.chromium.net.UrlRequest
 import java.io.IOException
 
 
 class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
 
+    @Volatile
     var urlRequest: UrlRequest? = null
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -62,22 +65,6 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             urlRequestBuilder.disableCache()
         }
 
-        request.body?.let {
-            val contentLength: Long = try {
-                it.length()
-            } catch (e: IOException) {
-                throw RuntimeException(e)
-            }
-
-            if (contentLength > 0) {
-                urlRequestBuilder.setUploadDataProvider(
-                    UploadDataHelper.getUploadDataProvider(
-                        it, client.writeTimeoutMillis
-                    ), DirectExecutor.INSTANCE
-                )
-            }
-        }
-
         var headers = request.headers
 
         // 添加 cookie
@@ -102,18 +89,22 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             urlRequestBuilder.addHeader(headers.name(i), headers.value(i))
         }
 
-        urlRequest = urlRequestBuilder.build()
-
-        // 检查请求是否已经被取消了
-        if (chain.call().isCanceled) {
-            urlRequest?.cancel()
-            throw IOException("This Request is canceled!")
-        } else {
-            urlRequest?.start()
+        val body = request.body
+        val upload = body?.toUploadDataProvider(client.writeTimeoutMillis)
+        try {
+            if (upload != null) urlRequestBuilder.setRequestBody(body, upload)
+            val activeRequest = urlRequestBuilder.build()
+            urlRequest = activeRequest
+            if (chain.call().isCanceled) throw IOException("This request is canceled")
+            activeRequest.start()
+            // Cronet ignores cancellation before start(). Cover a concurrent cancel().
+            if (chain.call().isCanceled) activeRequest.cancel()
+            return callback.response
+        } catch (failure: Throwable) {
+            // Cronet may defer provider.close() until read() returns. Wake a pending
+            // pipe read even when the producer has no timeout and hasn't written yet.
+            if (upload is StreamingUploadDataProvider) upload.closeAfterFailure(failure)
+            throw failure
         }
-
-        return callback.response
     }
-
-
 }

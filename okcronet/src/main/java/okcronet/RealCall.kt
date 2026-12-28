@@ -44,6 +44,7 @@ internal class RealCall(
     private val request: Request
 ) : Call {
 
+    @Volatile
     private var callCronetInterceptor: CallCronetInterceptor? = null
 
     private val executed = AtomicBoolean(false)

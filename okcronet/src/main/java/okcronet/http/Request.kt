@@ -280,25 +280,22 @@ class Request private constructor(
         }
 
         private fun handleHeader() {
-            if (body != null) {
-                val contentLength: Long = try {
-                    body!!.length()
-                } catch (e: IOException) {
-                    throw RuntimeException(e)
-                }
-                if (contentLength != -1L) {
-                    headers["Content-Length"] = contentLength.toString()
-
-                    val contentType: String? = headers["Content-Type"] ?: body!!.contentType()?.toString()
-
-                    if (contentType == null) {
-                        // Cronet 始终要求当存在 body 时，也要存在 Content-Type。
-                        headers["Content-Type"] = "application/octet-stream"
-                    } else {
-                        headers["Content-Type"] = contentType
-                    }
-                }
+            val body = body ?: return
+            val contentLength = try {
+                body.length()
+            } catch (e: IOException) {
+                throw RuntimeException(e)
             }
+            if (contentLength == -1L) {
+                headers.removeAll("Content-Length")
+            } else {
+                headers["Content-Length"] = contentLength.toString()
+            }
+
+            // Cronet requires Content-Type for chunked uploads too.
+            headers["Content-Type"] = headers["Content-Type"]
+                ?: body.contentType()?.toString()
+                ?: "application/octet-stream"
         }
 
         private companion object {
