@@ -32,6 +32,7 @@ import okio.buffer
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -137,7 +138,7 @@ internal class PipeUploadReader(
         const val BUFFER_SIZE = 64L * 1024
 
         // Writers may block on backpressure, independently of Cronet's upload executor.
-        val writers = Executors.newCachedThreadPool()
+        val writers: ExecutorService = Executors.newCachedThreadPool()
     }
 }
 
