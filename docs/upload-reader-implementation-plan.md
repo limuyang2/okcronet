@@ -1,6 +1,6 @@
 # okcronet 统一 UploadReader 与上传进度实施规划
 
-基线为 `dev` 分支的 `df19e58d81e264d90b9a7a7e3ed98f8c535f575f`。本文记录实施顺序、目标契约与验收方法。复现结果来自基线，性能数据来自独立原型，任务清单用于跟踪后续开发。
+基线为 `dev` 分支的 `df19e58d81e264d90b9a7a7e3ed98f8c535f575f`。本文记录实施顺序、目标契约与验收方法。第 7.1 节记录独立原型，第 9 节记录本次实施和验证。
 
 ## 1. 要交付的结果
 
@@ -26,8 +26,8 @@
 | [UploadDataHelper.kt](../okcronet/src/main/java/okcronet/UploadDataHelper.kt) 与 [http/Util.kt](../okcronet/src/main/java/okcronet/http/Util.kt) | Provider 和执行器分别按请求体类型分派。小定长 Body 在读取线程直接执行用户代码 | 工厂一次确定选型与执行要求。读取端等待用户数据时可超时、可取消 |
 | [CallCronetInterceptor.kt](../okcronet/src/main/java/okcronet/CallCronetInterceptor.kt) | 异常清理依赖具体流式 Provider 类型 | 三个入口都遵循明确的资源所有权，启动失败也能释放已接管的资源 |
 | [RequestBody.kt](../okcronet/src/main/java/okcronet/http/RequestBody.kt) | PFD 交给上传方托管。检查两个版本的原生实现发现，首次打开通道前关闭存在描述符泄漏风险 | Android 测试覆盖未读、零长度、取消、部分构造失败和重复关闭 |
-| [MultipartUploadReader.kt](../okcronet/src/main/java/okcronet/MultipartUploadReader.kt) | 读取文件 A 后以等长 B 原子替换路径。当前顶层文件重传读 A，Multipart 重传读 B | 复用已打开的文件，或在重开时先校验身份。身份变化时禁止静默发送 B |
-| [StreamingUploadDataProvider.kt](../okcronet/src/main/java/okcronet/StreamingUploadDataProvider.kt) | 定长流最后一次读取额外分配 1 字节探测。分块流和定长流的计数需求尚未统一 | 可信来源按其边界完成，任意生产者独立验证结束信号，统一累计实际字节 |
+| [MultipartUploadReader.kt](../okcronet/src/main/java/okcronet/upload/MultipartUploadReader.kt) | 读取文件 A 后以等长 B 原子替换路径。当前顶层文件重传读 A，Multipart 重传读 B | 复用已打开的文件，或在重开时先校验身份。身份变化时禁止静默发送 B |
+| [原 StreamingUploadDataProvider 的迁移位置](../okcronet/src/main/java/okcronet/upload/ReaderUploadDataProvider.kt) | 定长流最后一次读取额外分配 1 字节探测。分块流和定长流的计数需求尚未统一 | 可信来源按其边界完成，任意生产者独立验证结束信号，统一累计实际字节 |
 
 在 JDK 17 下使用 Cronet 119.6045.31 和 500.1.0 均复现了两种情况。声明 1 字节的自定义 Body 设置 50 ms 写超时，250 ms 后仍在等，关闭后再等 100 ms 也未释放。文件声明 64 字节后截断为 0，原生 Provider 可以给出 0 字节的定长成功回调。两者都应成为回归用例。
 
@@ -143,9 +143,9 @@ internal interface UploadReader : Closeable {
 
 ## 4. 上传进度设计
 
-### 4.1 公开入口提案
+### 4.1 公开入口
 
-在 `Request.Builder` 上提供可选监听。以下为目标调用方式，实际发布前对 Kotlin 和 Java 调用方做兼容性检查。
+在 `Request.Builder` 上提供可选监听。以下为便捷入口的调用方式。
 
 ```kotlin
 val request = Request.Builder()
@@ -196,9 +196,9 @@ val request = Request.Builder()
 
 ### 阶段 0 · 固定对照与回归样本
 
-- [ ] 以 `df19e58` 生成 Release AAR、公开 Kotlin/Java API 清单和同条件性能记录。归档运行环境、设备、Cronet 依赖和实际内核版本。
-- [ ] 保留现有 15 个 JVM、3 个 Android 上传用例。增加独立构造的 multipart 期望字节、定长和分块样本及可控阻塞生产者。基线失败用例记录实际触发条件。
-- [ ] 将临时工程验证过的 307 → 308 → 200、首字节取消和性能对照整理成可重复的测试方案。验收时使用固定种子、文件大小和缓冲区，记录校验值。
+- [x] 以 `df19e58` 生成 Release AAR、公开 Kotlin/Java API 清单和同条件性能记录。归档运行环境、设备、Cronet 依赖和实际内核版本。
+- [x] 保留现有 15 个 JVM、3 个 Android 上传用例。增加独立构造的 multipart 期望字节、定长和分块样本及可控阻塞生产者。基线失败用例记录实际触发条件。
+- [x] 将临时工程验证过的 307 → 308 → 200、首字节取消和性能对照整理成可重复的测试方案。验收时使用固定种子、文件大小和缓冲区，记录校验值。
 
 **阶段验收**
 
@@ -206,9 +206,9 @@ val request = Request.Builder()
 
 ### 阶段 1 · 建立唯一 Provider 和读取契约
 
-- [ ] 在 `upload/` 中提取 `UploadReader` 和 `ReaderUploadDataProvider`。先接管现有 Streaming 路径。工厂一次返回读取实现及执行要求。
-- [ ] 调整 `UploadDataHelper` 和两个扩展入口，共用创建逻辑。拦截器接入统一的失败释放和取消句柄，覆盖 Provider 创建、注册、build、start、首字节等待和终态回调。
-- [ ] 统一定长、分块、EOF、空体、回退和在途取消契约。进度所需的计数先在内部建立，验证 64 位计数边界。
+- [x] 在 `upload/` 中提取 `UploadReader` 和 `ReaderUploadDataProvider`。先接管现有 Streaming 路径。工厂一次返回读取实现及执行要求。
+- [x] 调整 `UploadDataHelper` 和两个扩展入口，共用创建逻辑。拦截器接入统一的失败释放和取消句柄，覆盖 Provider 创建、注册、build、start、首字节等待和终态回调。
+- [x] 统一定长、分块、EOF、空体、回退和在途取消契约。进度所需的计数先在内部建立，验证 64 位计数边界。
 
 **阶段验收**
 
@@ -216,9 +216,9 @@ val request = Request.Builder()
 
 ### 阶段 2 · 迁移直接读取的内存、表单、文件和 PFD
 
-- [ ] 从 Multipart 子实现提取 Memory 和 File Reader，共用游标、切片、文件打开、长度一致性与关闭逻辑。固定表单编码输入，避免 Builder 复用改变已构建请求内容。
-- [ ] 先迁移字节数组、字符串和 ByteString，再迁移 Form、File、常规 PFD。准备数据发生在直接读取之前。文件按已打开通道读取，复用同一个缓冲区，回退重置位置。
-- [ ] 分别核对 `getLength()`、实际头、收到的字节和 rewind。覆盖未打开 PFD、空文件、截断和原子替换。测量单文件与内存路径的每块额外分配、读取次数和工作线程数。
+- [x] 从 Multipart 子实现提取 Memory 和 File Reader，共用游标、切片、文件打开、长度一致性与关闭逻辑。固定表单编码输入，避免 Builder 复用改变已构建请求内容。
+- [x] 先迁移字节数组、字符串和 ByteString，再迁移 Form、File、常规 PFD。准备数据发生在直接读取之前。文件按已打开通道读取，复用同一个缓冲区，回退重置位置。
+- [x] 分别核对 `getLength()`、实际头、收到的字节和 rewind。覆盖未打开 PFD、空文件、截断和原子替换。测量单文件与内存路径的每块额外分配、读取次数和工作线程数。
 
 **阶段验收**
 
@@ -226,9 +226,9 @@ val request = Request.Builder()
 
 ### 阶段 3 · 收敛自定义 Body、超时和回放
 
-- [ ] 提取 `PipeUploadReader`、`ReplayUploadReader` 与 `ReplayStore`。使用同一套受控写入流程，按来源选择内存回放、共享存储回放或一次性消费。
-- [ ] 顶层自定义 Body 全部迁入可取消路径，旧内存转换器只在尚未切换的小型 Multipart 过渡路径使用。保留小型定长请求体大小检查、首次写入异常和重复重传语义。
-- [ ] 在 `execute()` 和 `enqueue()` 下验证 1 字节慢流、满管道、写超时为 0 的主动取消，以及四路阻塞后第五路恢复。对异常与超时核对原始 cause。
+- [x] 提取 `PipeUploadReader`、`ReplayUploadReader` 与 `ReplayStore`。使用同一套受控写入流程，按来源选择内存回放、共享存储回放或一次性消费。
+- [x] 顶层自定义 Body 全部迁入可取消路径，旧内存转换器只在尚未切换的小型 Multipart 过渡路径使用。保留小型定长请求体大小检查、首次写入异常和重复重传语义。
+- [x] 在 `execute()` 和 `enqueue()` 下验证 1 字节慢流、满管道、写超时为 0 的主动取消，以及四路阻塞后第五路恢复。对异常与超时核对原始 cause。
 
 **阶段验收**
 
@@ -236,9 +236,9 @@ val request = Request.Builder()
 
 ### 阶段 4 · 统一全部 Multipart 和回收旧分支
 
-- [ ] 使所有大小的 Multipart 进入同一个组合 Reader。复用 [MultipartBody.writeParts](../okcronet/src/main/java/okcronet/http/MultipartBody.kt) 编码头部和边界，嵌套结构共享预算与回放存储。
-- [ ] 实现第 3 节的文件保持与重开校验，补足原子替换及文件数量边界回归。多文件、重复回退和部分失败后核查所有资源。
-- [ ] 删除旧 Provider、重复的 Part 数据源实现及按 Body 类型二次判断执行器的代码。生产模块只有一个自研 UploadDataProvider 子类，所有入口都创建它。
+- [x] 使所有大小的 Multipart 进入同一个组合 Reader。复用 [MultipartBody.writeParts](../okcronet/src/main/java/okcronet/http/MultipartBody.kt) 编码头部和边界，嵌套结构共享预算与回放存储。
+- [x] 实现第 3 节的文件保持与重开校验，补足原子替换及文件数量边界回归。多文件、重复回退和部分失败后核查所有资源。
+- [x] 删除旧 Provider、重复的 Part 数据源实现及按 Body 类型二次判断执行器的代码。生产模块只有一个自研 UploadDataProvider 子类，所有入口都创建它。
 
 **阶段验收**
 
@@ -246,9 +246,9 @@ val request = Request.Builder()
 
 ### 阶段 5 · Request 进度与业务接入
 
-- [ ] 增加可选的 Request 监听配置和合并分发器，按第 4 节完成首尾事件、重传轮次、并发隔离和终态处理。
-- [ ] 验证 `Request.newBuilder()`、Builder 复用、仅改 Header 的拦截器、同一 Request 多次 newCall 和 clone 的配置传递。通过公开入口调用时保证计数器按请求隔离。
-- [ ] 给出 Kotlin 与 Java 调用样例，更新 [中文说明](../README_CN.md) 与 [英文说明](../README.md)。说明进度单位、未知长度、重置、回调线程及完成语义。示例日志避免再次消费一次性 Body。
+- [x] 增加可选的 Request 监听配置和合并分发器，按第 4 节完成首尾事件、重传轮次、并发隔离和终态处理。
+- [x] 验证 `Request.newBuilder()`、Builder 复用、仅改 Header 的拦截器、同一 Request 多次 newCall 和 clone 的配置传递。通过公开入口调用时保证计数器按请求隔离。
+- [x] 给出 Kotlin 与 Java 调用样例，更新 [中文说明](../README_CN.md) 与 [英文说明](../README.md)。说明进度单位、未知长度、重置、回调线程及完成语义。示例日志避免再次消费一次性 Body。
 
 **阶段验收**
 
@@ -256,9 +256,9 @@ val request = Request.Builder()
 
 ### 阶段 6 · 发布前验收
 
-- [ ] 复跑双版本 JVM 测试、Android 文件与网络测试、构建、Lint、公开 API 和性能矩阵。保存版本、设备、测试报告与样本分布。
-- [ ] 对每个阶段的已知复现点核对“基线触发 → 新版通过”。对异常场景检查请求结果、字节一致性、线程和资源回收。
-- [ ] 检查生产模块的类与导入，确认旧的原生分派、重复计数与同步自定义转换路径已退出。若需要性能基线，使用基线产物或测试工程中的对照实现。
+- [x] 复跑双版本 JVM 测试、Android 文件与网络测试、构建、Lint、公开 API 和性能矩阵。保存版本、设备、测试报告与样本分布。
+- [x] 对每个阶段的已知复现点核对“基线触发 → 新版通过”。对异常场景检查请求结果、字节一致性、线程和资源回收。
+- [x] 检查生产模块的类与导入，确认旧的原生分派、重复计数与同步自定义转换路径已退出。若需要性能基线，使用基线产物或测试工程中的对照实现。
 
 **阶段验收**
 
@@ -275,16 +275,16 @@ val request = Request.Builder()
 | Multipart 与 Replay | 固定 boundary 的独立报文样本、嵌套、空 Part、头部转义、混合来源、未知总长度。先在缓存内回退，再跨阈值回退，再读完整体。验证 `writeTo()` 次数、回放偏移和临时文件清理 |
 | [UploadCancellationTest](../app/src/test/java/io/github/limuyang2/okcronet/UploadCancellationTest.kt) | 同步和异步分别覆盖创建失败、启动前取消、正在等首字节、正在等尾部、Pipe 写满、回退中取消、重复 close。使用闩锁证明已进入等待，所有等待带测试超时 |
 | [FileDescriptorUploadTest](../app/src/androidTest/java/io/github/limuyang2/okcronet/FileDescriptorUploadTest.kt) | 真实文件、管道、未读关闭、零长度、未 start、初始化中断、小 Multipart 的 PFD、7/8/9 和大量文件、嵌套预算。检查原描述符失效与文件峰值 |
-| 建议新增 `UploadProgressTest` | 假时钟与可控队列验证首尾、100 ms 窗口、无监听、接近同时完成和取消、慢监听、拒绝执行、监听异常、重入取消及 clone 隔离。多次重传按轮次验证单调性 |
-| 建议新增 `UploadRedirectTest` | 真实 Cronet 对本机服务发送 POST，连续 307、308、200。同步与异步各跑固定长度、分块、普通文件、一次性 Part。逐轮校验方法、头部、收到的字节与进度。测试专用回环设置只应用于测试环境 |
+| [UploadProgressTest](../okcronet/src/test/java/okcronet/upload/UploadProgressTest.kt) | 假时钟与可控队列验证首尾、100 ms 窗口、无监听、接近同时完成和取消、慢监听、拒绝执行、监听异常、重入取消及 clone 隔离。多次重传按轮次验证单调性 |
+| [UploadRedirectTest](../app/src/uploadTest/kotlin/io/github/limuyang2/okcronet/UploadRedirectTest.kt) | 真实 Cronet 对本机服务发送 POST，连续 307、308、200。同步与异步各跑固定长度、分块、普通文件、一次性 Part。逐轮校验方法、头部、收到的字节与进度。测试专用回环设置只应用于测试环境 |
 
 **兼容性与执行命令**
 
 ```bash
 ./gradlew :okcronet:assembleDebug :okcronet:assembleRelease :app:assembleDebug
 ./gradlew :app:testDebugUnitTest --tests '*Upload*Test' --rerun
-./gradlew :app:testDebugUnitTest --rerun
-./gradlew :app:connectedDebugAndroidTest
+./gradlew :app:testDebugUnitTest --rerun :okcronet:testDebugUnitTest --rerun
+./gradlew :app:connectedDebugAndroidTest -PuploadLoopbackTests=true --rerun
 ./gradlew :okcronet:lintDebug :app:lintDebug
 ```
 
@@ -317,10 +317,44 @@ val request = Request.Builder()
 
 ## 8. 完成检查
 
-- [ ] 生产代码中所有带 Body 的入口进入同一 Provider，顶层和 Part 复用 Reader。普通文件和内存上传没有额外生产线程。
-- [ ] 旧公开 API 兼容，业务通过 Request 订阅进度，保留既有 Okio 包装能力。每轮有清晰的进度与完成边界。
-- [ ] 已复现的短文件、路径替换、小 Body 超时、启动前资源、取消等待及重放场景都有可重复回归测试。
-- [ ] 通过 JVM、设备、真实重定向、资源压力和 API 对比，性能结果标明构建、运行时、设备与协议。所有可复现的退化有处理结论。
-- [ ] 文档列明配置、默认值、线程、一次性数据源与临时存储成本。变更记录能追溯到相应阶段的提交与测试结果。
+- [x] 生产代码中所有带 Body 的入口进入同一 Provider，顶层和 Part 复用 Reader。普通文件和内存上传没有额外生产线程。
+- [x] 旧公开 API 兼容，业务通过 Request 订阅进度，保留既有 Okio 包装能力。每轮有清晰的进度与完成边界。
+- [x] 已复现的短文件、路径替换、小 Body 超时、启动前资源、取消等待及重放场景都有可重复回归测试。
+- [x] 通过双版本 JVM、Android 模拟器、真实重定向、文件预算、并发取消和 API 对比，结果见第 9 节。
+- [ ] 补充真机 HTTP/3 与最低 API 运行时验证，持续跟踪大文件尾部延迟。
+- [x] 文档列明配置、默认值、线程、一次性数据源与临时存储成本。变更记录能追溯到相应阶段的提交与测试结果。
 
 参考契约可从 Android Developers 的 `org.chromium.net.UploadDataProvider`、`UploadDataSink`、`android.system.Os.fstat` 与 `StructStat` 查阅。交付时同时核对项目实际引入的 119.6045.31 和 500.1.0 AAR。
+
+## 9. 实施与验证记录
+
+### 9.1 代码与复测入口
+
+- `f7f968e` 提取统一 Provider 和流式读取契约，`13cff40` 复用内存与文件 Reader，`090777e` 接入小请求超时与回放，`d4d6beb` 统一 Multipart 和数据源选型，`94441ad` 增加进度 API、示例、设备测试及边界回归。
+- [UploadReaderFactory](../okcronet/src/main/java/okcronet/upload/UploadReaderFactory.kt) 统一创建 Provider。[ReaderUploadDataProvider](../okcronet/src/main/java/okcronet/upload/ReaderUploadDataProvider.kt) 处理读、回退、计数和关闭。[UploadProgressDispatcher](../okcronet/src/main/java/okcronet/upload/UploadProgressDispatcher.kt) 实现主线程便捷回调、自定义执行器和事件合并。
+- JDK 17 构建库 Debug、Release 及示例 Debug 成功。库和示例 Lint 分别为 0 错误、1 和 6 条基线警告。Release AAR 公开签名差异为新增进度接口，旧的三参数内部 `@JvmSynthetic setRequestBody` 辅助方法随重复分派移除。用基线和新版分别编译 Java、Kotlin 消费端，四组均能在新版运行。
+- 上传 JVM 测试共 34 个，含 20 个 Provider、5 个请求取消、9 个内部进度测试。独立装载 Cronet 119.6045.31 和 500.1.0 各通过 34 个。基线上的 1 字节阻塞、Multipart 等长文件替换回归样本均先复现失败，再通过。
+- Android 16 Pixel Tablet 模拟器使用 arm64，实测内核 119.0.6045.31 和 155.0.8059.16。两个版本各通过 7 个 PFD/文件测试和 4 个本机 HTTP 测试，另有 1 个示例测试。旧版通过临时 Gradle 初始化脚本替换示例依赖为 119 的 api、common、embedded 三件套，并为此次构建指定 `-Pandroid.uniquePackageNames=false` 兼容其同名命名空间。
+- `-PuploadLoopbackTests=true` 仅为测试构建开启回环套件及 127.0.0.1 明文访问。覆盖同步与异步 307 → 308 → 200，逐轮检查字节和进度，包含未知长度、一次性 Part、空体、clone 和等待首字节时取消。常规构建使用默认网络策略。
+- 7、8、9、48 个文件的请求分别观察到 7、8、8、8 个库打开的路径文件，关闭后归零。超过预算的顺序槽在重开时拒绝同路径的替换文件。
+
+### 9.2 本轮性能记录
+
+同一 Android 16 模拟器和 Cronet 500.1.0，库 Release 字节码加载进隔离的 Debug 宿主。服务端在模拟器本机通过 HTTP 接收并校验 CRC32。下表为关闭进度的中位数，单位 ms。并发列计量四个请求全部完成的耗时。先分组测量基线和候选，再复测波动较大的样本。候选全矩阵采于最后一次空体通知时序调整前。
+
+| 样本 | 基线单路 | 候选单路 | 基线四路 | 候选四路 |
+| --- | ---: | ---: | ---: | ---: |
+| 内存 4 MiB | 7.85 | 7.74 | 50.99 | 42.17 |
+| 文件 4 MiB | 81.80 | 79.18 | 130.95 | 131.25 |
+| 文件 16 MiB | 308.26 | 342.55 | 491.58 | 498.82 |
+| 文件 64 MiB | 1244.39 | 1211.92 | 2122.66 | 1889.50 |
+| 双文件 Multipart 8 MiB | 163.16 | 152.12 | 258.87 | 243.98 |
+| 自定义定长 4 MiB | 96.32 | 89.88 | 159.72 | 135.83 |
+| 自定义分块 4 MiB | 114.27 | 107.79 | 202.39 | 166.41 |
+| 小表单 | 3.67 | 3.57 | 10.22 | 7.96 |
+
+- 首轮预热 3 次。4 MiB 内存和文件单路各 21 次，其他单路 6 次。四路各 4 次，64 MiB 四路 2 次。64 MiB 文件单路 P95 从 1247.85 到 1681.12 ms，样本量有限。
+- 16 MiB 文件单路首轮超过调查线。独立复测每组 21 次，基线中位数和 P95 为 311.21 / 378.60 ms，候选为 324.82 / 456.58 ms，最终 `94441ad` 为 308.36 / 322.89 ms。中位数回退未稳定复现，尾延迟保留为真机复测项。
+- 4 MiB 文件默认 100 ms 进度为 80.45 ms，间隔 0 为 113.08 ms。对应内存数据为 8.51 和 11.72 ms。间隔 0 仍合并积压的中间进度。
+- JDK 17 的 16 MiB Provider 单独测试用 8、16、32、64 KiB 目标缓冲区，文件与内存均分别读取 2048、1024、512、256 次，读取线程在计量循环内的额外分配中位数均为 0 字节。该值只覆盖 JVM 读取循环。
+- 本轮结果覆盖 Android 16 回环和 JVM。待补测真机 HTTP/3、API 21 至 23 运行时、持续并发下的 GC 与磁盘峰值。

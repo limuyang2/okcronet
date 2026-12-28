@@ -117,6 +117,47 @@ class UploadRedirectTest {
     }
 
     @Test
+    fun cancelBeforeFirstByte_interruptsWriterWithoutTimeout() {
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val body = object : RequestBody() {
+            override fun length() = 1L
+            override fun contentType() = null
+            override fun writeTo(sink: BufferedSink) {
+                try {
+                    writing.countDown()
+                    release.await()
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        val request = Request.Builder().url(url).post(body).build()
+        val call = CronetClient.Builder(engine).setWriteTimeoutMillis(0).setCallTimeoutMillis(0)
+            .build().newCall(request)
+        val failed = CountDownLatch(1)
+        try {
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    failed.countDown()
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.close()
+                }
+            })
+            assertTrue(writing.await(3, TimeUnit.SECONDS))
+            call.cancel()
+            assertTrue(stopped.await(3, TimeUnit.SECONDS))
+            assertTrue(failed.await(3, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            call.cancel()
+        }
+    }
+
+    @Test
     fun emptyAndSingleBlockBody_reportOnMainThread() {
         for (bytes in listOf(byteArrayOf(), byteArrayOf(42))) {
             val event = CompletableFuture<Triple<Long, Long, Boolean>>()
