@@ -54,12 +54,25 @@ internal class ReaderUploadDataProvider(
     private var bytesRead = 0L
     private var finished = false
 
-    override fun getLength(): Long = reader.contentLength
+    private val contentLength = reader.contentLength
+
+    override fun getLength(): Long {
+        checkOpen()
+        if (reader is FileUploadReader) {
+            try {
+                reader.prepare()
+            } catch (e: Exception) {
+                closeAfterFailure(e)
+                throw e
+            }
+        }
+        return contentLength
+    }
 
     override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
         val finalChunk = try {
             checkOpen()
-            if (finished || length == 0L || !byteBuffer.hasRemaining()) {
+            if (finished || contentLength == 0L || !byteBuffer.hasRemaining()) {
                 throw IOException("Unexpected upload read")
             }
             val start = byteBuffer.position()
@@ -70,7 +83,7 @@ internal class ReaderUploadDataProvider(
                 throw IOException("Upload reader returned an inconsistent buffer")
             }
             if (count == -1) {
-                if (length >= 0L) throw IOException("Expected $length bytes but got $bytesRead")
+                if (contentLength >= 0L) throw IOException("Expected $contentLength bytes but got $bytesRead")
                 finished = true
                 true
             } else {
@@ -78,10 +91,10 @@ internal class ReaderUploadDataProvider(
                     throw IOException("Invalid upload read size: $count")
                 }
                 bytesRead += count
-                if (length >= 0L && bytesRead > length) {
-                    throw IOException("Upload exceeded $length bytes")
+                if (contentLength >= 0L && bytesRead > contentLength) {
+                    throw IOException("Upload exceeded $contentLength bytes")
                 }
-                finished = bytesRead == length
+                finished = bytesRead == contentLength
                 false
             }
         } catch (e: Exception) {

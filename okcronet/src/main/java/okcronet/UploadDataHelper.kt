@@ -23,14 +23,12 @@
  */
 package okcronet
 
-import okcronet.http.ByteArrayRequestBody
-import okcronet.http.ByteStringRequestBody
-import okcronet.http.FileDescriptorRequestBody
-import okcronet.http.FileRequestBody
 import okcronet.http.RequestBody
 import okcronet.http.MultipartBody
 import okcronet.upload.PipeUploadReader
 import okcronet.upload.ReaderUploadDataProvider
+import okcronet.upload.MemoryUploadReader
+import okcronet.upload.UploadReaderFactory
 import okio.Buffer
 import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
@@ -61,19 +59,10 @@ class UploadDataHelper private constructor() {
         fun getUploadDataProvider(
             requestBody: RequestBody, writeTimeoutMillis: Long
         ): UploadDataProvider {
-            when (requestBody) {
-                is ByteArrayRequestBody -> return UploadDataProviders.create(
-                    requestBody.bytes, requestBody.offset, requestBody.byteCount
-                )
-                is ByteStringRequestBody -> return UploadDataProviders.create(requestBody.bytes.asByteBuffer())
-                is FileRequestBody -> return UploadDataProviders.create(requestBody.file)
-            }
-
             val contentLength = requestBody.length()
+            val direct = UploadReaderFactory.directReader(requestBody, contentLength)
+            if (direct != null) return ReaderUploadDataProvider(direct, direct is MemoryUploadReader)
             return when {
-                // Cronet's descriptor provider only accepts regular files. Pipes have size -1.
-                requestBody is FileDescriptorRequestBody && contentLength >= 0 ->
-                    UploadDataProviders.create(requestBody.descriptor)
                 contentLength == -1L || contentLength > IN_MEMORY_BODY_LENGTH_THRESHOLD_BYTES ->
                     ReaderUploadDataProvider(
                         if (requestBody is MultipartBody) {

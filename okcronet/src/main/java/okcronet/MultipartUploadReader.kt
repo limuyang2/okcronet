@@ -23,20 +23,16 @@
  */
 package okcronet
 
-import android.os.ParcelFileDescriptor
-import okcronet.http.ByteArrayRequestBody
-import okcronet.http.ByteStringRequestBody
-import okcronet.http.FileDescriptorRequestBody
 import okcronet.http.FileRequestBody
-import okcronet.http.FormBody
 import okcronet.http.MultipartBody
 import okcronet.http.RequestBody
+import okcronet.upload.MemoryUploadReader
+import okcronet.upload.UploadReaderFactory
 import okcronet.upload.PipeUploadReader
 import okcronet.upload.UploadReader
 import okio.Buffer
 import java.io.Closeable
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -50,6 +46,16 @@ internal class MultipartUploadReader(
 ) : UploadReader {
     private val parts = mutableListOf<UploadReader>()
     private var index = 0
+    private val fileCount = body.pathFileCount()
+    private var fileIndex = 0
+
+    private fun MultipartBody.pathFileCount(): Int = parts.sumOf {
+        when (val part = it.body) {
+            is FileRequestBody -> 1
+            is MultipartBody -> part.pathFileCount()
+            else -> 0
+        }
+    }
     private val replay = ReplayStore()
     @Volatile
     private var closed = false
@@ -66,27 +72,16 @@ internal class MultipartUploadReader(
                 append(body, framing)
             } else {
                 drainFraming(framing)
-                parts += when (body) {
-                    is ByteArrayRequestBody -> MemoryPart(
-                        ByteBuffer.wrap(body.bytes, body.offset, body.byteCount).slice()
-                    )
-                    is ByteStringRequestBody -> MemoryPart(body.bytes.asByteBuffer())
-                    is FileRequestBody -> FilePart(length, file = body.file)
-                    is FileDescriptorRequestBody if length >= 0 ->
-                        FilePart(length, descriptor = body.descriptor)
-                    is FormBody -> {
-                        val encoded = Buffer()
-                        body.writeTo(encoded)
-                        MemoryPart(ByteBuffer.wrap(encoded.readByteArray()))
-                    }
-                    else -> RecordedPart(body, length)
-                }
+                if (body is FileRequestBody) fileIndex++
+                val releaseAtEof = fileCount > MAX_OPEN_FILES && fileIndex >= MAX_OPEN_FILES
+                parts += UploadReaderFactory.directReader(body, length, releaseAtEof)
+                    ?: RecordedPart(body, length)
             }
         }
     }
 
     private fun drainFraming(framing: Buffer) {
-        if (!framing.exhausted()) parts += MemoryPart(ByteBuffer.wrap(framing.readByteArray()))
+        if (!framing.exhausted()) parts += MemoryUploadReader(ByteBuffer.wrap(framing.readByteArray()))
     }
 
     override fun read(target: ByteBuffer): Int {
@@ -127,81 +122,8 @@ internal class MultipartUploadReader(
         failure?.let { throw it }
     }
 
-    private class MemoryPart(private val data: ByteBuffer) : UploadReader {
-        override val contentLength = data.remaining().toLong()
-
-        override fun read(target: ByteBuffer): Int {
-            if (!data.hasRemaining()) return -1
-            val count = minOf(target.remaining(), data.remaining())
-            val limit = data.limit()
-            data.limit(data.position() + count)
-            target.put(data)
-            data.limit(limit)
-            return count
-        }
-
-        override fun rewind() {
-            data.position(0)
-        }
-
-        override fun close() = Unit
-    }
-
-    private class FilePart(
-        private val length: Long,
-        private val file: File? = null,
-        private val descriptor: ParcelFileDescriptor? = null
-    ) : UploadReader {
-        private var channel: FileChannel? = null
-        override val contentLength = length
-        private var remaining = length
-        private var closed = false
-
-        @Synchronized
-        private fun open(): FileChannel {
-            if (closed) throw IOException("Upload closed")
-            val input = if (file != null) {
-                FileInputStream(file)
-            } else {
-                ParcelFileDescriptor.AutoCloseInputStream(checkNotNull(descriptor))
-            }
-            val source = input.channel
-            channel = source
-            if (descriptor != null) source.position(0L)
-            return source
-        }
-
-        override fun read(target: ByteBuffer): Int {
-            val source = channel ?: open()
-            if (remaining == length && source.size() != length) {
-                throw IOException("Multipart file size changed")
-            }
-            if (remaining == 0L) {
-                // Release ordinary files as we go. A descriptor must stay open for rewind.
-                if (file != null) source.close()
-                return -1
-            }
-            val count = source.read(target)
-            if (count <= 0 || count > remaining) throw IOException("Multipart file size changed")
-            remaining -= count
-            return count
-        }
-
-        override fun rewind() {
-            if (file != null) {
-                channel?.close()
-                channel = null
-            } else {
-                channel?.position(0L)
-            }
-            remaining = length
-        }
-
-        @Synchronized
-        override fun close() {
-            closed = true
-            if (channel != null) channel?.close() else descriptor?.close()
-        }
+    private companion object {
+        const val MAX_OPEN_FILES = 8
     }
 
     /**

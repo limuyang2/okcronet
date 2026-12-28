@@ -23,7 +23,7 @@
  */
 package okcronet.http
 
-import okcronet.DirectExecutor
+import okcronet.upload.ReaderUploadDataProvider
 import okcronet.UploadDataHelper
 import okio.BufferedSource
 import okio.ByteString.Companion.decodeHex
@@ -200,10 +200,7 @@ fun UrlRequest.Builder.setRequestBody(body: RequestBody, writeTimeoutMillis: Lon
 
 @JvmSynthetic
 internal fun UrlRequest.Builder.setRequestBody(body: RequestBody, provider: UploadDataProvider): UrlRequest.Builder {
-    val executor = when (body) {
-        is ByteArrayRequestBody, is ByteStringRequestBody -> DirectExecutor.INSTANCE
-        else -> uploadExecutor
-    }
+    val executor = (provider as? ReaderUploadDataProvider)?.executor ?: uploadExecutor
     return setUploadDataProvider(provider, executor)
 }
 

@@ -44,7 +44,16 @@ class FormBody internal constructor(
     val size: Int
         get() = encodedNames.size
 
-    private var contentLength = -1L
+    internal val encodedBytes by lazy {
+        val buffer = Buffer()
+        for (i in encodedNames.indices) {
+            if (i > 0) buffer.writeByte('&'.code)
+            buffer.writeUtf8(encodedNames[i])
+            buffer.writeByte('='.code)
+            buffer.writeUtf8(encodedValues[i])
+        }
+        buffer.readByteString()
+    }
 
     fun encodedName(index: Int) = encodedNames[index]
 
@@ -56,36 +65,10 @@ class FormBody internal constructor(
 
     override fun contentType(): MediaType = CONTENT_TYPE
 
-    override fun length(): Long {
-        if (contentLength == -1L) {
-            contentLength = writeOrCountBytes(null)
-        }
-        return contentLength
-    }
+    override fun length(): Long = encodedBytes.size.toLong()
 
     override fun writeTo(sink: BufferedSink) {
-        writeOrCountBytes(sink)
-    }
-
-    private fun writeOrCountBytes(sink: BufferedSink?): Long {
-        val countBytes = sink == null
-
-        var byteCount = 0L
-        val buffer: Buffer = if (countBytes) Buffer() else sink!!.buffer
-
-        for (i in encodedNames.indices) {
-            if (i > 0) buffer.writeByte('&'.code)
-            buffer.writeUtf8(encodedNames[i])
-            buffer.writeByte('='.code)
-            buffer.writeUtf8(encodedValues[i])
-        }
-
-        if (countBytes) {
-            byteCount = buffer.size
-            buffer.clear()
-        }
-
-        return byteCount
+        sink.write(encodedBytes)
     }
 
     class Builder @JvmOverloads constructor(private val charset: Charset? = null) {
@@ -120,7 +103,7 @@ class FormBody internal constructor(
             )
         }
 
-        fun build(): FormBody = FormBody(names, values)
+        fun build(): FormBody = FormBody(names.toList(), values.toList())
     }
 
     companion object {
