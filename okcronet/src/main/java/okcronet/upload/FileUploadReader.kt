@@ -71,7 +71,7 @@ internal class FileUploadReader(
         return source
     }
 
-    // A missing file can report zero length. Cronet need never call read() for empty bodies.
+    // Bind the path when Cronet first obtains the length, even for empty files.
     fun prepare() {
         if (channel == null) open()
     }
@@ -79,6 +79,7 @@ internal class FileUploadReader(
     override fun read(target: ByteBuffer): Int {
         val source = channel ?: open()
         if (remaining == 0L) {
+            if (contentLength == 0L && source.size() != 0L) throw IOException("Upload file size changed")
             if (releaseAtEof) source.close()
             return -1
         }

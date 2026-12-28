@@ -23,11 +23,14 @@
  */
 package okcronet.http
 
+import okcronet.UploadProgressListener
 import okcronet.http.HttpUrl.Companion.toHttpUrl
 import okcronet.http.RequestBody.Companion.EMPTY_REQUEST_BODY
+import okcronet.upload.UploadProgressConfig
 import org.chromium.net.UrlRequest
 import java.io.IOException
 import java.net.URL
+import java.util.concurrent.Executor
 import kotlin.reflect.KClass
 import kotlin.reflect.cast
 
@@ -100,6 +103,8 @@ class Request private constructor(
             this.url = request.url
             this.method = request.method
             this.body = request.body
+            this.priority = request.priority
+            this.disableCache = request.disableCache
             this.tags =
                 when {
                     request.tags.isEmpty() -> mapOf()
@@ -194,6 +199,19 @@ class Request private constructor(
 
         fun post(body: RequestBody) = method("POST", body)
 
+        /**
+         * Observe request-body bytes on the main thread, coalescing updates over 100 ms.
+         * The total is -1 for unknown lengths. Pass null to remove the observer.
+         */
+        fun uploadProgress(listener: ((uploadedBytes: Long, totalBytes: Long) -> Unit)?): Builder =
+            tag(UploadProgressConfig::class, listener?.let { UploadProgressConfig.mainThread(it) })
+
+        /** Receive per-attempt progress asynchronously. A slow observer may skip intermediate values. */
+        fun uploadProgress(
+            executor: Executor,
+            intervalMillis: Long,
+            listener: UploadProgressListener
+        ): Builder = tag(UploadProgressConfig::class, UploadProgressConfig(executor, intervalMillis, listener))
 
         fun delete(body: RequestBody = EMPTY_REQUEST_BODY) = method("DELETE", body)
 
@@ -275,7 +293,7 @@ class Request private constructor(
                 body,
                 priority,
                 disableCache,
-                tags,
+                tags.toMap(),
             )
         }
 

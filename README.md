@@ -101,6 +101,40 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
     cronetClient.newCall(request).execute()
 ```
 
+## Upload progress
+
+Register progress on the request. The simple callback runs on Android's main thread. Intermediate updates are coalesced over 100 ms. The total is `-1` for a body of unknown length.
+
+```kotlin
+import okcronet.http.Request
+import okcronet.http.RequestBody.Companion.toRequestBody
+
+val request = Request.Builder()
+    .url("https://example.com/upload")
+    .post(file.toRequestBody())
+    .uploadProgress { uploadedBytes, totalBytes ->
+        println("$uploadedBytes / $totalBytes")
+    }
+    .build()
+```
+
+For a custom executor, interval in milliseconds and attempt number, use the detailed listener. Here `body` is a RequestBody and `executor` is a Java Executor.
+
+```java
+Request request = new Request.Builder()
+    .url("https://example.com/upload")
+    .post(body)
+    .uploadProgress(executor, 100L, (call, event) -> {
+        System.out.println(event.getAttempt() + " " + event.getUploadedBytes()
+                + "/" + event.getTotalBytes() + " complete=" + event.getBodyComplete());
+    })
+    .build();
+```
+
+Progress counts bytes provided to Cronet, including multipart framing. Check the HTTP response for server success. Each successful rewind starts a new attempt from zero. An empty body completes at 0/0. Set the interval to 0 to request frequent updates. A busy listener may skip intermediate values. Call `uploadProgress(null)` to remove the listener.
+
+Keep files and byte arrays stable until the call finishes. Passing a ParcelFileDescriptor transfers ownership to the upload. Large or unknown-length custom streams at the top level are one-shot after reading starts. Custom multipart parts share a 64 KiB replay buffer and spill to a temporary file above that limit. Closing the provider releases the replay storage.
+
 # Proguard
 You need to add obfuscation rules for `cronet`. If you are using the version officially provided by Google, it will be included automatically.
 

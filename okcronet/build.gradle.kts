@@ -45,6 +45,8 @@ dependencies {
     implementation(libs.squareup.okio)
 
     compileOnly(libs.cronet.api)
+    testImplementation(libs.cronet.api)
+    testImplementation(libs.junit)
 }
 
 //---------- maven upload info -----------------------------------

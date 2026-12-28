@@ -35,6 +35,15 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    // Only the opt-in loopback suite needs HTTP on 127.0.0.1.
+    if (providers.gradleProperty("uploadLoopbackTests").orNull == "true") {
+        sourceSets.getByName("debug") {
+            manifest.srcFile("src/uploadTest/AndroidManifest.xml")
+            res.directories.add("src/uploadTest/res")
+        }
+        sourceSets.getByName("androidTest").kotlin.directories.add("src/uploadTest/kotlin")
+    }
 }
 
 dependencies {

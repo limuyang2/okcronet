@@ -1,6 +1,7 @@
 package io.github.limuyang2.okcronet
 
 import android.os.ParcelFileDescriptor
+import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import okcronet.http.MultipartBody
@@ -63,6 +64,43 @@ class FileDescriptorUploadTest {
             .build()
         assertThrows(IOException::class.java) { body.toUploadDataProvider() }
         assertFalse(fd.valid())
+    }
+
+    @Test
+    fun multipart_openFileBudget_isSharedAndReleasedOnClose() {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val dir = File(cache, "budget-${System.nanoTime()}").apply { check(mkdir()) }
+        val prefix = dir.canonicalPath + "/"
+        fun openFileCount(): Int = checkNotNull(File("/proc/self/fd").listFiles()).count {
+            runCatching { Os.readlink(it.path).startsWith(prefix) }.getOrDefault(false)
+        }
+        try {
+            for (count in listOf(7, 8, 9, 48)) {
+                val builder = MultipartBody.Builder()
+                repeat(count) { index ->
+                    val file = File(dir, "file-$index").apply { writeBytes(ByteArray(8192)) }
+                    builder.addFormDataPart("file", file.name, file.toRequestBody())
+                }
+                val provider = builder.build().toUploadDataProvider()
+                assertEquals(0, openFileCount())
+                provider.use {
+                    val target = ByteBuffer.allocateDirect(4096)
+                    var read = 0L
+                    var peak = 0
+                    while (read < provider.length) {
+                        target.clear()
+                        provider.read(TestSink(), target)
+                        assertTrue(target.position() > 0)
+                        read += target.position()
+                        peak = maxOf(peak, openFileCount())
+                    }
+                    assertEquals(minOf(count, 8), peak)
+                }
+                assertEquals(0, openFileCount())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

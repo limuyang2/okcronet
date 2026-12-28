@@ -24,11 +24,15 @@
 package okcronet
 
 import okcronet.http.Cookie
+import okcronet.http.Request
 import okcronet.http.Response
 import okcronet.upload.ReaderUploadDataProvider
+import okcronet.upload.UploadProgressConfig
+import okcronet.upload.UploadProgressDispatcher
 import okcronet.upload.UploadReaderFactory
 import org.chromium.net.UrlRequest
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 
 
 class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
@@ -36,21 +40,63 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     @Volatile
     var urlRequest: UrlRequest? = null
 
+    private val activeUpload = AtomicReference<ReaderUploadDataProvider?>()
+    private var progressConfig: UploadProgressConfig? = null
     @Volatile
-    private var activeUpload: ReaderUploadDataProvider? = null
+    private var progress: UploadProgressDispatcher? = null
 
     internal fun cancel() {
-        activeUpload?.cancel()
+        activeUpload.get()?.cancel()
+        progress?.cancel()
         urlRequest?.cancel()
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
 
-        // 构建 Cronet 的 Callback
-        val callback = ResponseCallback(request, client.readTimeoutMillis, client.cookieJar, client.isFollowRedirect)
+        val upload = request.body?.let { body ->
+            val expectedLength = request.header("Content-Length")?.toLongOrNull() ?: -1L
+            UploadReaderFactory.create(body, client.writeTimeoutMillis, expectedLength)
+        }
+        val callback = ResponseCallback(
+            request, client.readTimeoutMillis, client.cookieJar, client.isFollowRedirect
+        )
+        try {
+            if (upload != null) {
+                upload.onClosed = { activeUpload.compareAndSet(upload, null) }
+                activeUpload.set(upload)
+            }
+            if (chain.call().isCanceled) throw IOException("This request is canceled")
+            val urlRequestBuilder = newRequestBuilder(request, callback)
+            if (upload != null) {
+                val config = request.tag(UploadProgressConfig::class)
+                if (config !== progressConfig) {
+                    progressConfig = config
+                    progress = config?.let { UploadProgressDispatcher(chain.call(), it) }
+                }
+                progress?.let(upload::observe)
+                urlRequestBuilder.setUploadDataProvider(upload, upload.executor)
+            }
+            val activeRequest = urlRequestBuilder.build()
+            urlRequest = activeRequest
+            if (chain.call().isCanceled) throw IOException("This request is canceled")
+            activeRequest.start()
+            // Cronet ignores cancellation before start(). Cover a concurrent cancel().
+            if (chain.call().isCanceled) {
+                activeRequest.cancel()
+            } else {
+                upload?.onRequestStarted()
+            }
+            return callback.response
+        } catch (failure: Throwable) {
+            // Cronet may defer provider.close() until read() returns. Wake a pending
+            // pipe read even when the producer has no timeout and hasn't written yet.
+            upload?.closeAfterFailure(failure)
+            throw failure
+        }
+    }
 
-        // 构建 Cronet 的 UrlRequest.Builder
+    private fun newRequestBuilder(request: Request, callback: ResponseCallback): UrlRequest.Builder {
         val urlRequestBuilder: UrlRequest.Builder = client.cronetEngine.newUrlRequestBuilder(
             request.url.toString(),
             callback,
@@ -90,32 +136,12 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             }
         }
 
-
         // 最后设置给 Cronet UrlRequest
         val s = headers.size
         for (i in 0 until s) {
             urlRequestBuilder.addHeader(headers.name(i), headers.value(i))
         }
 
-        val upload = request.body?.let {
-            val expectedLength = request.header("Content-Length")?.toLongOrNull() ?: -1L
-            UploadReaderFactory.create(it, client.writeTimeoutMillis, expectedLength)
-        }
-        activeUpload = upload
-        try {
-            if (upload != null) urlRequestBuilder.setUploadDataProvider(upload, upload.executor)
-            val activeRequest = urlRequestBuilder.build()
-            urlRequest = activeRequest
-            if (chain.call().isCanceled) throw IOException("This request is canceled")
-            activeRequest.start()
-            // Cronet ignores cancellation before start(). Cover a concurrent cancel().
-            if (chain.call().isCanceled) activeRequest.cancel()
-            return callback.response
-        } catch (failure: Throwable) {
-            // Cronet may defer provider.close() until read() returns. Wake a pending
-            // pipe read even when the producer has no timeout and hasn't written yet.
-            upload?.closeAfterFailure(failure)
-            throw failure
-        }
+        return urlRequestBuilder
     }
 }

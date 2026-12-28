@@ -2,10 +2,7 @@ package io.github.limuyang2.okcronet
 
 import android.util.Log
 import okcronet.Interceptor
-import okcronet.http.FileRequestBody
-import okcronet.http.MultipartBody
 import okcronet.http.Response
-import okio.Buffer
 
 /**
  * @author 李沐阳
@@ -17,7 +14,7 @@ class LogInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request())
 
-        val n = response.peekBody(Long.MAX_VALUE)
+        val n = response.peekBody(64L * 1024)
         val bodyString = n.string()
         val requestParameter = response.request
         val responseInfo = response.urlResponseInfo
@@ -32,16 +29,6 @@ class LogInterceptor : Interceptor {
                 append(": ")
                 append(it.second)
                 append("\n")
-            }
-
-            requestParameter.body?.let {
-                if (it is MultipartBody || it is FileRequestBody) {
-                    return@let
-                }
-                val buffer = Buffer()
-                it.writeTo(buffer)
-
-                append("- body: ${buffer.readByteString().utf8()}\n")
             }
 
             append("\n")

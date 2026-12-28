@@ -12,6 +12,7 @@ import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
 import org.chromium.net.UrlRequest
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.IOException
 import java.net.URL
@@ -21,6 +22,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class UploadCancellationTest {
     @Test
@@ -34,18 +36,81 @@ class UploadCancellationTest {
     }
 
     @Test
+    fun cancelFourBlockedUploads_releasesWorkersForNextUpload() {
+        val started = CountDownLatch(4)
+        val stopped = CountDownLatch(4)
+        val release = CountDownLatch(1)
+        val running = mutableListOf<Call>()
+        val body = object : RequestBody() {
+            override fun contentType() = null
+            override fun length() = 1L
+            override fun writeTo(sink: BufferedSink) {
+                started.countDown()
+                try {
+                    release.await()
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        val request = Request.Builder().url("https://example.com").post(body).build()
+        val callback = object : Callback {
+            override fun onFailure(call: Call, e: IOException) = Unit
+            override fun onResponse(call: Call, response: Response) = error("Unexpected response")
+        }
+        val executor = Executors.newFixedThreadPool(5)
+        fun call(engine: DeferredCloseEngine, req: Request): Call =
+            CronetClient.Builder(engine).setCallbackExecutorService(executor)
+                .setCallTimeoutMillis(0).setWriteTimeoutMillis(0).build().newCall(req)
+        try {
+            val engines = List(4) { DeferredCloseEngine() }
+            for (engine in engines) {
+                val upload = call(engine, request)
+                running.add(upload)
+                upload.enqueue(callback)
+            }
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            val nextEngine = DeferredCloseEngine()
+            val next = call(nextEngine, request.newBuilder().post(object : RequestBody() {
+                override fun contentType() = null
+                override fun length() = 1L
+                override fun writeTo(sink: BufferedSink) {
+                    sink.writeByte(1)
+                }
+            }).build())
+            next.enqueue(callback)
+            running.forEach { it.cancel() }
+            running.add(next)
+            assertTrue(stopped.await(3, TimeUnit.SECONDS))
+            engines.forEach { assertTrue(it.readResult.get(3, TimeUnit.SECONDS) is IOException) }
+            assertEquals(null, nextEngine.readResult.get(3, TimeUnit.SECONDS))
+        } finally {
+            running.forEach { it.cancel() }
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun slowFixedBody_timesOutOnBothCallPaths() {
+        for (async in listOf(false, true)) {
+            checkCancellation(async, length = 1L, timeoutMillis = 300)
+        }
+    }
+
+    @Test
     fun smallFixedBody_cancelBeforeFirstByte_releasesUpload() {
         checkCancellation(async = false, length = 1L)
         checkCancellation(async = true, length = 1L)
     }
 
-    private fun checkCancellation(async: Boolean, length: Long = -1L) {
+    private fun checkCancellation(async: Boolean, length: Long = -1L, timeoutMillis: Long = 0) {
         val engine = DeferredCloseEngine()
         val executor = Executors.newSingleThreadExecutor()
         val client = CronetClient.Builder(engine)
             .setCallbackExecutorService(executor)
             .setCallTimeoutMillis(0)
-            .setWriteTimeoutMillis(0)
+            .setWriteTimeoutMillis(timeoutMillis)
             .build()
         val writing = CountDownLatch(1)
         val stopped = CountDownLatch(1)
@@ -83,6 +148,12 @@ class UploadCancellationTest {
             }
 
             assertTrue("Writer never started", writing.await(3, TimeUnit.SECONDS))
+            if (timeoutMillis > 0) {
+                val readError = engine.readResult.get(3, TimeUnit.SECONDS)
+                assertTrue(readError?.cause is TimeoutException)
+                assertTrue(stopped.await(3, TimeUnit.SECONDS))
+            }
+            // This engine defers the transport callback until the test cancels.
             call.cancel()
             assertTrue(result.get(3, TimeUnit.SECONDS) is IOException)
             assertTrue("Writer still waiting", stopped.await(3, TimeUnit.SECONDS))

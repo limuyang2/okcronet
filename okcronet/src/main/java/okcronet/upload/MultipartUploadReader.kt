@@ -25,7 +25,6 @@ package okcronet.upload
 
 import okcronet.http.FileRequestBody
 import okcronet.http.MultipartBody
-import okcronet.http.RequestBody
 import okio.Buffer
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -38,6 +37,7 @@ internal class MultipartUploadReader(
 ) : UploadReader {
     private val parts = mutableListOf<UploadReader>()
     private var index = 0
+    // Above the limit, keep the first seven open and share the eighth slot.
     private val fileCount = body.pathFileCount()
     private var fileIndex = 0
     private val replay = ReplayStore()

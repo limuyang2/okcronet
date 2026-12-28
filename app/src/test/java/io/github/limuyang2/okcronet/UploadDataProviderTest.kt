@@ -48,6 +48,59 @@ class UploadDataProviderTest {
     }
 
     @Test
+    fun boundarySizes_preserveOffsetLimitAndSentinels() {
+        for (size in listOf(0, 1, 8191, 8192, 8193, 65535, 65536, 65537, 1048575, 1048576, 1048577)) {
+            val bytes = ByteArray(size) { (it * 7).toByte() }
+            val body = object : RequestBody() {
+                override fun contentType() = null
+                override fun length() = size.toLong()
+                override fun writeTo(sink: BufferedSink) {
+                    sink.write(bytes)
+                }
+            }
+            for (input in listOf(body, bytes.toRequestBody(), bytes.toByteString().toRequestBody())) {
+                input.toUploadDataProvider().use { provider ->
+                    assertEquals(size.toLong(), provider.length)
+                    val target = ByteBuffer.allocateDirect(16387)
+                    val out = Buffer()
+                    while (out.size < size) {
+                        target.clear()
+                        target.put(0, 43)
+                        target.put(target.capacity() - 1, 45)
+                        target.position(1)
+                        target.limit(target.capacity() - 1)
+                        val result = TestSink()
+                        provider.read(result, target)
+                        assertNull(result.error)
+                        assertEquals(1, result.successfulReads)
+                        assertTrue(target.position() > 1)
+                        assertEquals(target.capacity() - 1, target.limit())
+                        target.flip()
+                        assertEquals(43, target.get().toInt())
+                        out.write(target)
+                        target.clear()
+                        assertEquals(45, target.get(target.capacity() - 1).toInt())
+                    }
+                    assertArrayEquals(bytes, out.readByteArray())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun fileReplacedAfterLength_bindsOriginalChannelBeforeFirstRead() {
+        val file = files.newFile().apply { writeText("A") }
+        val replacement = files.newFile().apply { writeText("B") }
+        file.toRequestBody().toUploadDataProvider().use {
+            assertEquals(1L, it.length)
+            Files.move(replacement.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            assertArrayEquals("A".toByteArray(), it.readAll())
+            it.rewind(TestSink())
+            assertArrayEquals("A".toByteArray(), it.readAll())
+        }
+    }
+
+    @Test
     fun smallCustomBody_replayUsesEncodedBytesOnce() {
         val bytes = ByteArray(1024 * 1024) { it.toByte() }
         var writes = 0

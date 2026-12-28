@@ -51,10 +51,19 @@ internal class ReaderUploadDataProvider(
 ) : UploadDataProvider() {
     val executor: Executor = if (direct) DirectExecutor.INSTANCE else uploadExecutor
     private val closed = AtomicBoolean()
+    private val contentLength = reader.contentLength
     private var bytesRead = 0L
     private var finished = false
+    private var progress: UploadProgressDispatcher? = null
+    private var attempt = 0
+    private var started = false
+    private var lengthAccepted = false
+    var onClosed: (() -> Unit)? = null
 
-    private val contentLength = reader.contentLength
+    fun observe(dispatcher: UploadProgressDispatcher) {
+        progress = dispatcher
+        attempt = dispatcher.begin(contentLength)
+    }
 
     override fun getLength(): Long {
         checkOpen()
@@ -66,7 +75,22 @@ internal class ReaderUploadDataProvider(
                 throw e
             }
         }
+        if (contentLength == 0L && progress != null) reportEmptyBody(accepted = true)
         return contentLength
+    }
+
+    fun onRequestStarted() {
+        if (contentLength == 0L && progress != null) reportEmptyBody(accepted = false)
+    }
+
+    // getLength() can run inside start(), or later on Cronet's upload executor.
+    @Synchronized
+    private fun reportEmptyBody(accepted: Boolean) {
+        if (accepted) lengthAccepted = true else started = true
+        if (started && lengthAccepted && !finished) {
+            finished = true
+            progress?.record(attempt, 0L, true)
+        }
     }
 
     override fun read(uploadDataSink: UploadDataSink, byteBuffer: ByteBuffer) {
@@ -102,6 +126,7 @@ internal class ReaderUploadDataProvider(
             uploadDataSink.onReadError(e)
             return
         }
+        progress?.record(attempt, bytesRead, finished)
         uploadDataSink.onReadSucceeded(finalChunk)
     }
 
@@ -117,6 +142,13 @@ internal class ReaderUploadDataProvider(
             uploadDataSink.onRewindError(e)
             return
         }
+        progress?.let {
+            attempt = it.begin(contentLength)
+            if (contentLength == 0L) {
+                finished = true
+                it.record(attempt, 0L, true)
+            }
+        }
         uploadDataSink.onRewindSucceeded()
     }
 
@@ -125,6 +157,7 @@ internal class ReaderUploadDataProvider(
     }
 
     fun closeAfterFailure(failure: Throwable) {
+        progress?.abort(attempt)
         try {
             close()
         } catch (e: Exception) {
@@ -134,7 +167,9 @@ internal class ReaderUploadDataProvider(
 
     fun cancel() {
         // Never queue cancellation behind the reads it must wake.
+        progress?.abort(attempt)
         if (closed.compareAndSet(false, true)) {
+            onClosed?.invoke()
             cleanupExecutor.execute {
                 try {
                     reader.close()
@@ -146,7 +181,10 @@ internal class ReaderUploadDataProvider(
     }
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) reader.close()
+        if (closed.compareAndSet(false, true)) {
+            onClosed?.invoke()
+            reader.close()
+        }
     }
 
     private companion object {

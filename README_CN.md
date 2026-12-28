@@ -108,6 +108,40 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
     cronetClient.newCall(request).execute()
 ```
 
+## 上传进度
+
+在 Request 上注册监听器。便捷回调在 Android 主线程执行，中间进度默认按 100 ms 合并。总长度未知时，`totalBytes` 为 `-1`。
+
+```kotlin
+import okcronet.http.Request
+import okcronet.http.RequestBody.Companion.toRequestBody
+
+val request = Request.Builder()
+    .url("https://example.com/upload")
+    .post(file.toRequestBody())
+    .uploadProgress { uploadedBytes, totalBytes ->
+        println("$uploadedBytes / $totalBytes")
+    }
+    .build()
+```
+
+详细回调支持指定执行器和毫秒间隔，事件包含上传轮次。示例中的 `body` 是 RequestBody，`executor` 是 Java Executor。
+
+```java
+Request request = new Request.Builder()
+    .url("https://example.com/upload")
+    .post(body)
+    .uploadProgress(executor, 100L, (call, event) -> {
+        System.out.println(event.getAttempt() + " " + event.getUploadedBytes()
+                + "/" + event.getTotalBytes() + " complete=" + event.getBodyComplete());
+    })
+    .build();
+```
+
+进度按已提供给 Cronet 的请求体字节统计，包含 Multipart 的头部和边界。服务端处理结果以 HTTP 响应为准。每次成功回退后轮次加一，字节数从零重新累计。空请求体完成时为 0/0。间隔设为 0 可提高通知频率，监听器繁忙时仍会合并中间值。使用 `uploadProgress(null)` 移除监听。
+
+上传期间请保持文件和字节数组内容稳定。传入的 ParcelFileDescriptor 由上传方负责关闭。顶层大型或未知长度的自定义流开始消费后只能使用一次。Multipart 中的自定义 Part 共享 64 KiB 回放缓存，超出后使用临时文件，关闭 Provider 时释放占用。
+
 # 混淆
 你需要增加 cronet 的混淆规则。如果你是用 Google 官方提供的版本，则会自动包含。
 
