@@ -5,36 +5,38 @@
 </picture>
 
 # okcronet
-A network request library similar to OKHTTP, implemented using Cronet
 
-[中文](https://github.com/limuyang2/okcronet/blob/main/README_CN.md)
+[中文](README_CN.md) · [Maven Central](https://central.sonatype.com/artifact/io.github.limuyang2/okcronet/2.1.0) · [2.1.0 release notes](https://github.com/limuyang2/okcronet/releases/tag/2.1.0)
 
-# Why
-Google provides a bridge implementation from `okhttp` to `Cronet` [cronet-transport-for-okhttp](https://github.com/google/cronet-transport-for-okhttp/), but as in `README` As described in the `Incompatibilities` content, you cannot use the source code to improve its functionality.
+okcronet is an Android HTTP client built on Cronet. It combines an OkHttp-style request and interceptor API with Cronet's HTTP/3 and QUIC support.
 
-Therefore, the goal of the okcronet project is to solve the problems of HTTP3/QUIC support provided by interceptors implemented by `Cronet`.
+okcronet manages calls, headers and timeouts directly so interceptors can control the full request lifecycle. For background on the design, see the [Cronet transport for OkHttp](https://github.com/google/cronet-transport-for-okhttp/) and the [OkHttp QUIC discussion](https://github.com/square/okhttp/issues/907).
 
-For answers about `okhttp`'s support for HTTP3/QUIC, you can view this [issues](https://github.com/square/okhttp/issues/907).
+## What's new in 2.1.0
 
-# Advantages of okcronet
-* Easy to use, consistent with OkHttp usage
-* Supports HTTP3/QUIC, which can provide better network performance
-* Supports all features of Cronet, such as caching, thread pools, proxies, etc.
+- Use [Kotlin coroutines](#kotlin-coroutines) to await a response, read a successful body, or process a response in a block that closes it automatically.
+- Subscribe to [server-sent events](#server-sent-events) with Kotlin Flow or Java callbacks. [Automatic reconnection](#reconnection-and-resumption) is opt-in and limited to GET requests without a body.
+- Read [lines or byte chunks](#line-and-byte-streams) as they arrive, [cancel calls by tag](#cancel-by-tag), and enable [HTTP logging](#http-logging) with sensitive headers masked by default.
 
-# Import
-You need to reference both the OkCronet library and the Cronet library.
-## okcronet Library:
+# Installation
+
+Add `mavenCentral()` and `google()` to your repositories. Include okcronet and choose one of the Cronet setups below.
+
+## Core library
+
 ```kotlin
 implementation("io.github.limuyang2:okcronet:2.1.0")
 ```
 
+> **Upgrading from 2.0.x?** Remove `io.github.limuyang2:okcronet-coroutines` to avoid duplicate classes. The core library now includes the coroutine extensions. Replace `call.executeAsync()` with `call.awaitResponse()` and import `okcronet.coroutines.awaitResponse`. The old method remains available as a deprecated alias.
+
 The 2.1.0 core library uses the Kotlin 2.5.0 toolchain and emits Kotlin 2.3 metadata and JVM 1.8 bytecode. Standalone Android consumers compiled with Kotlin Gradle plugin versions 2.2.10, 2.3.20, 2.4.21 and 2.5.0. Okio and kotlinx-coroutines-core are transitive API dependencies. See the [tested configurations](docs/2.1.0-streaming-plan.md#7-消费者兼容性).
 
-## Cronet Library:
-Ensure `google()` is included in your repositories.
+## Cronet
 
-### Google Official Cronet (Bundled):
-#### Way 1 (Google Maven, Recommended)
+### Bundled Cronet
+
+#### Google Maven (recommended)
 [Latest Version (MvnRepository)](https://mvnrepository.com/artifact/org.chromium.net/cronet) · [Google Maven Index](https://dl.google.com/dl/android/maven2/org/chromium/net/group-index.xml)
 ```kotlin
 // Cronet core API (also enables Android 14+ system HttpEngine & fallback; replaces deprecated cronet-api / cronet-common)
@@ -42,21 +44,23 @@ implementation("org.chromium.net:cronet:500.1.0")
 // Bundled native .so implementation (no Google Play Services required; replaces deprecated cronet-embedded)
 implementation("org.chromium.net:cronet-bundled:500.1.0")
 ```
-#### Way 2
+#### Chromium snapshots
 If you want a snapshot built directly from `chromium`, you can obtain it from the official storage bucket: [Google Cloud Storage](https://console.cloud.google.com/storage/browser/chromium-cronet/android;tab=objects?inv=1&invt=Abmz0w&prefix=&forceOnObjectsSortingFiltering=true)
 
-### Google Play Cronet:
+### Google Play Cronet
 Reference link - [Android Developers](https://developer.android.com/develop/connectivity/cronet/start#kts)
 ```kotlin
 implementation("org.chromium.net:cronet:500.1.0")
 implementation("com.google.android.gms:play-services-cronet:18.1.1")
 ```
 
-# Using
-The usage is consistent with the usage of okhttp. There is just one more `CronetEngine` creation work.
-## Build a globally unique CronetEngine
+# Usage
+
+## Create a shared CronetEngine
+
+Create a [CronetEngine](https://developer.android.com/develop/connectivity/cronet) once and reuse it across requests. Pass it to `CronetClient.Builder`.
+
 ```kotlin
-    // cronetEngine needs to maintain global uniqueness and cannot be created repeatedly
     private val cronetEngine: CronetEngine by lazy(LazyThreadSafetyMode.NONE) {
         val httpCacheDir =
             File(
@@ -119,7 +123,7 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 ## Kotlin coroutines
 
-Starting with 2.1.0, `okcronet` includes `Call.awaitResponse()` and brings in `kotlinx-coroutines-core` transitively. If you used the separate coroutine extension in 2.0.x, replace that dependency with the `okcronet` dependency above; `Call.executeAsync()` remains as a deprecated alias for smooth migration, and new code should use `awaitResponse()`.
+Use `awaitResponse()` to inspect any HTTP status and manage the response yourself. The [block overload](#managed-responses-and-http-errors) closes the response for you.
 
 ```kotlin
 import kotlinx.coroutines.Dispatchers
@@ -280,9 +284,11 @@ client.byteFlow(request, chunkSize = 8192).collect { chunk -> println(chunk.size
 
 Each example starts its own request. Both require HTTP 2xx, honor client timeouts and read at the collector's pace. Lines use UTF-8, default to a 1 MiB limit and include a final unterminated line. Each byte chunk is an independent ByteArray. Collect a Flow with a one-shot request body only once.
 
-`client.cancelAll("feed")` matches an untyped tag by value, including a Class object used as the tag. For `.tag<MyTag>(value)`, cancel by key with `client.cancelAll<MyTag>()`, `client.cancelAllByType(MyTag::class)` or Java's `client.cancelAllByType(MyTag.class)`. Cancellation covers queued calls, running calls and open response bodies on the shared dispatcher.
-
 Event, line and byte streams share 64 concurrent blocking reads. Additional reads wait for a slot and can exit on cancellation or an overall Call timeout. The body idle timeout starts when a read waits for data.
+
+## Cancel by tag
+
+`client.cancelAll("feed")` matches an untyped tag by value, including a Class object used as the tag. For `.tag<MyTag>(value)`, cancel by key with `client.cancelAll<MyTag>()`, `client.cancelAllByType(MyTag::class)` or Java's `client.cancelAllByType(MyTag.class)`. Cancellation covers queued calls, running calls and open response bodies on the shared dispatcher. Cancellation also stops SSE sessions waiting to reconnect.
 
 ## HTTP logging
 

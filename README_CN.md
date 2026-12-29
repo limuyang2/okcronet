@@ -5,37 +5,38 @@
 </picture>
 
 # okcronet
-类似 okhttp 的网络请求库，使用 Cronet 实现
 
-# Why
-Google 提供了一个 `okhttp` 到 `Cronet` 的桥接实现 [cronet-transport-for-okhttp](https://github.com/google/cronet-transport-for-okhttp/)，但是正如 `README` 中[不兼容性]中所说的，由于无法修改okhttp中的代码，无法完善其功能，例如标头、超时处理等等。
+[English](README.md) · [Maven Central](https://central.sonatype.com/artifact/io.github.limuyang2/okcronet/2.1.0) · [2.1.0 发布说明](https://github.com/limuyang2/okcronet/releases/tag/2.1.0)
 
-因此，okcronet 项目的目标是，解决使用 `Cronet` 实现的拦截器来提供的 HTTP3/QUIC 支持中存在的问题。
+okcronet 是基于 Cronet 的 Android HTTP 客户端，提供与 OkHttp 风格相近的请求和拦截器 API，并通过 Cronet 支持 HTTP/3 和 QUIC。
 
-关于 `okhttp` 在对 HTTP3/QUIC 的支持性方面的解答，可以查看此[issues](https://github.com/square/okhttp/issues/907)。
+okcronet 直接管理请求的执行、标头和超时，让拦截器能参与请求的整个生命周期。设计背景可参考 [Google 的 Cronet 与 OkHttp 桥接方案](https://github.com/google/cronet-transport-for-okhttp/)和 [OkHttp 关于 QUIC 的讨论](https://github.com/square/okhttp/issues/907)。
 
-## okcronet 的优势
-* 使用简单，与 OkHttp 使用方式保持一致
-* 支持 HTTP3/QUIC，可以提供更好的网络性能
-* 支持 Cronet 的所有功能，例如缓存、线程池、代理等
+## 2.1.0 新功能
+
+- 使用 [Kotlin 协程](#kotlin-协程)等待响应、直接读取成功响应的正文，或在代码块中处理响应并由库自动关闭。
+- 通过 Kotlin Flow 或 Java 回调接收 [SSE 事件流](#sse-事件流)。[自动重连与续订](#自动重连与续订)默认关闭，仅适用于无正文的 GET 请求。
+- [按行或字节块读取](#按行或字节块读取)流式响应，或[按 Tag 取消请求](#按-tag-取消请求)。开启 [HTTP 日志](#http-日志)后，常见敏感标头默认脱敏。
 
 # 引用
-你需要同时引用本库以及 Cronet 库。
-关于 Cronet 的引用，你可以使用任何 Cronet 的实现库，只要它遵守 cronet-api 
+
+在仓库配置中加入 `mavenCentral()` 和 `google()`。引入 okcronet 后，从下方选择一种 Cronet 接入方式。
 
 ## 引入本库
+
 ```kotlin
-// 引入本库
 implementation("io.github.limuyang2:okcronet:2.1.0")
 ```
+
+> **从 2.0.x 升级时，请移除 `io.github.limuyang2:okcronet-coroutines`，避免重复类冲突。** 协程扩展已并入核心库。将 `call.executeAsync()` 替换为 `call.awaitResponse()`，并导入 `okcronet.coroutines.awaitResponse`。旧方法仍保留为已弃用的兼容别名。
 
 2.1.0 核心库使用 Kotlin 2.5.0 工具链构建，生成 Kotlin 2.3 元数据和 JVM 1.8 字节码。已通过 Kotlin Gradle 插件 2.2.10、2.3.20、2.4.21 和 2.5.0 的独立 Android 项目编译验证。Okio 和 kotlinx-coroutines-core 由 okcronet 传递引入。具体配置见[兼容性验证](docs/2.1.0-streaming-plan.md#7-消费者兼容性)。
 
 ## 引入 Cronet 库
-请确保项目仓库已包含 `google()`。
 
-### 中国大陆内（内置 so）
-#### 方式1（Google Maven，推荐）
+### 内置 Cronet 原生库
+
+#### Google Maven（推荐）
 [MvnRepository 最新版本](https://mvnrepository.com/artifact/org.chromium.net/cronet) · [Google Maven 索引](https://dl.google.com/dl/android/maven2/org/chromium/net/group-index.xml)
 ```kotlin
 // Cronet 核心 API（含 Android 14+ 系统 HttpEngine 与降级实现，替代已废弃的 cronet-api / cronet-common）
@@ -43,7 +44,7 @@ implementation("org.chromium.net:cronet:500.1.0")
 // 内置本地 so 实现（不依赖 Google Play 服务，替代已废弃的 cronet-embedded）
 implementation("org.chromium.net:cronet-bundled:500.1.0")
 ```
-#### 方式2
+#### Chromium 快照
 如需使用与 `chromium` 同步的最新构建产物，可前往官方存储桶获取：[Google Cloud Storage](https://console.cloud.google.com/storage/browser/chromium-cronet/android;tab=objects?inv=1&invt=Abmz0w&prefix=&forceOnObjectsSortingFiltering=true)
 
 ### 海外 Google Play
@@ -54,15 +55,13 @@ implementation("org.chromium.net:cronet:500.1.0")
 implementation("com.google.android.gms:play-services-cronet:18.1.1")
 ```
 
-
-
 # 如何使用
-整体使用方式与 okhttp 使用方式保持一致。只是多了一个 `CronetEngine` 的创建工作。
 
-## 构建唯一的 CronetEngine
-具体的 api 说明请参考 [Cronet](https://developer.android.com/develop/connectivity/cronet)
+## 创建共享的 CronetEngine
+
+创建 [CronetEngine](https://developer.android.com/develop/connectivity/cronet) 后，将它传给 `CronetClient.Builder`，在多个请求间复用。
+
 ```kotlin
-    // cronetEngine 需要要保持全局唯一性，不可重复创建
     private val cronetEngine: CronetEngine by lazy(LazyThreadSafetyMode.NONE) {
         val httpCacheDir =
             File(
@@ -125,7 +124,7 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 ## Kotlin 协程
 
-从 2.1.0 起，`okcronet` 内置 `Call.awaitResponse()`，并传递引入 `kotlinx-coroutines-core`。如果在 2.0.x 中使用了独立协程扩展，请将该依赖替换为上方的 `okcronet` 依赖；原 `Call.executeAsync()` 作为 `@Deprecated` 别名保留以便平滑过渡，新代码请改用 `awaitResponse()`。
+使用 `awaitResponse()` 获取任意 HTTP 状态的响应，并自行管理响应体。也可以使用[代码块重载](#自动关闭响应与-http-错误)，由库自动关闭响应。
 
 ```kotlin
 import kotlinx.coroutines.Dispatchers
@@ -286,9 +285,11 @@ client.byteFlow(request, chunkSize = 8192).collect { chunk -> println(chunk.size
 
 以上示例各自发起请求。两者均要求 HTTP 2xx，沿用 Client 超时，按消费速度读取。行流使用 UTF-8，默认每行最多 1 MiB，保留末尾无换行符的一行。字节流每次交付独立的 ByteArray。一次性请求体的 Flow 只能收集一次。
 
-`client.cancelAll("feed")` 按普通 Tag 的值取消请求，传入 Class 对象也按值匹配。通过 `.tag<MyTag>(value)` 添加类型 Tag 后，使用 `client.cancelAll<MyTag>()`、`client.cancelAllByType(MyTag::class)` 或 Java 的 `client.cancelAllByType(MyTag.class)` 按键取消。范围包括共享 Dispatcher 的排队请求、运行请求和已返回但仍在读取的正文。
-
 事件流、行流和字节流共用 64 个阻塞读取名额。名额用满时，后续读取会排队，仍可通过取消或 Call 总超时退出。正文空闲超时从实际等待读取时开始计时。
+
+## 按 Tag 取消请求
+
+`client.cancelAll("feed")` 按普通 Tag 的值取消请求，传入 Class 对象也按值匹配。通过 `.tag<MyTag>(value)` 添加类型 Tag 后，使用 `client.cancelAll<MyTag>()`、`client.cancelAllByType(MyTag::class)` 或 Java 的 `client.cancelAllByType(MyTag.class)` 按键取消。范围包括共享 Dispatcher 的排队请求、运行请求和已返回但仍在读取的正文。取消范围也包括处于重连等待期的 SSE 会话。
 
 ## HTTP 日志
 
