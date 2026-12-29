@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/assets/logo.svg" alt="okcronet" width="72" height="72" />
+</p>
+
 # okcronet
 类似 okhttp 的网络请求库，使用 Cronet 实现
 

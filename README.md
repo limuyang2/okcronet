@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/assets/logo.svg" alt="okcronet" width="72" height="72" />
+</p>
+
 # okcronet
 A network request library similar to OKHTTP, implemented using Cronet
 
