@@ -4,11 +4,19 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import okcronet.Call
+import okcronet.Callback
+import okcronet.CronetClient
+import okcronet.CronetTimeoutException
+import okcronet.Dispatcher
 import okcronet.http.MultipartBody
+import okcronet.http.Request
 import okcronet.http.RequestBody
 import okcronet.http.RequestBody.Companion.toRequestBody
+import okcronet.http.Response
 import okcronet.http.toUploadDataProvider
 import okio.Buffer
+import org.chromium.net.CronetEngine
 import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
 import org.junit.Assert.assertArrayEquals
@@ -21,9 +29,75 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class FileDescriptorUploadTest {
+    private enum class Stop { CANCEL, TIMEOUT, REJECT }
+
+    @Test
+    fun queuedCancellationTimeoutAndRejectionReleaseUnopenedDescriptors() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val engine = CronetEngine.Builder(context).build()
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = Dispatcher(executor).apply { maxRequests = 1 }
+        val gate = CountDownLatch(1)
+        val request = Request.Builder().url("https://example.com/").build()
+        val client = CronetClient.Builder(engine).setDispatcher(dispatcher)
+            .addInterceptor { throw IOException("unexpected execution") }.build()
+        fun enqueue(call: Call): CompletableFuture<IOException> {
+            val result = CompletableFuture<IOException>()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { result.complete(e) }
+                override fun onResponse(call: Call, response: Response) = error("unexpected response")
+            })
+            return result
+        }
+        try {
+            executor.execute { gate.await(10, TimeUnit.SECONDS) }
+            val blocker = enqueue(client.newCall(request))
+            for (stop in Stop.entries) {
+                if (stop == Stop.REJECT) {
+                    executor.shutdown()
+                    gate.countDown()
+                    blocker.get(2, TimeUnit.SECONDS)
+                    assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS))
+                }
+                for (nested in listOf(false, true)) {
+                    val (reader, writer) = ParcelFileDescriptor.createPipe()
+                    writer.close()
+                    reader.use {
+                        val fd = reader.fileDescriptor
+                        val part = reader.toRequestBody()
+                        val body = if (nested) {
+                            val inner = MultipartBody.Builder().addFormDataPart("data", null, part).build()
+                            MultipartBody.Builder().addFormDataPart("nested", null, inner).build()
+                        } else part
+                        val call = client.newCall(request.newBuilder().post(body).build())
+                        if (stop == Stop.TIMEOUT) call.timeout().timeout(150, TimeUnit.MILLISECONDS)
+                        val failure = enqueue(call)
+                        if (stop == Stop.CANCEL) call.cancel()
+                        val error = failure.get(2, TimeUnit.SECONDS)
+                        when (stop) {
+                            Stop.REJECT -> assertTrue(error.cause is RejectedExecutionException)
+                            Stop.TIMEOUT -> assertTrue(error is CronetTimeoutException)
+                            Stop.CANCEL -> assertEquals("Request canceled", error.message)
+                        }
+                        assertFalse(fd.valid())
+                    }
+                }
+            }
+        } finally {
+            gate.countDown()
+            executor.shutdownNow()
+            engine.shutdown()
+        }
+    }
+
     @Test
     fun closeBeforeRead_releasesEmptyFileAndUnvisitedParts() {
         val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir

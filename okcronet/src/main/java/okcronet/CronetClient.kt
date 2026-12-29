@@ -31,7 +31,6 @@ import org.chromium.net.CronetEngine
 import org.chromium.net.RequestFinishedInfo
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 
 /**
  * @author 李沐阳
@@ -40,7 +39,6 @@ import java.util.concurrent.Executors
  */
 class CronetClient private constructor(
     val cronetEngine: CronetEngine,
-    val responseCallbackExecutor: Executor,
     val readTimeoutMillis: Long,
     val writeTimeoutMillis: Long,
     val callTimeoutMillis: Long,
@@ -54,15 +52,15 @@ class CronetClient private constructor(
     val requestFinishedInfoListener: RequestFinishedInfo.Listener?,
     val networkHandle: Long?,
     val annotationList: List<Any>?,
-    val dispatcher: Dispatcher = Dispatcher()
+    val dispatcher: Dispatcher
 ) : Call.Factory {
 
+    /** Runs asynchronous calls and their callbacks. Queued cancellations use separate workers. */
+    val responseCallbackExecutor: Executor get() = dispatcher.executorService
 
     override fun newCall(request: Request): Call = RealCall(this, request)
 
-    /**
-     * Cancel all calls
-     */
+    /** Cancels queued calls, running calls and open downloads on the shared dispatcher. */
     fun cancelAll() {
         dispatcher.cancelAll()
     }
@@ -71,7 +69,8 @@ class CronetClient private constructor(
         private var readTimeoutMillis: Long = 5_000L
         private var writeTimeoutMillis: Long = 5_000L
 
-        private var callTimeoutMillis: Long = 10_000L
+        private var callTimeoutMillis: Long = 0L
+        private var dispatcher: Dispatcher? = null
         private var callbackExecutorService: ExecutorService? = null
         private var cookieJar: CookieJar? = null
         private var isFollowRedirect: Boolean = true
@@ -82,13 +81,7 @@ class CronetClient private constructor(
         private var networkHandle: Long? = null
         private var annotationList: MutableList<Any>? = null
 
-        /**
-         * Set read timeout millis
-         * 读取超时
-         *
-         * @param readTimeoutMillis 毫秒
-         * @return
-         */
+        /** Limits cookie loading, response header waits and idle reads. Zero disables the limit. */
         fun setReadTimeoutMillis(readTimeoutMillis: Long): Builder {
             check(readTimeoutMillis >= 0) {
                 "Read timeout mustn't be negative!"
@@ -97,13 +90,7 @@ class CronetClient private constructor(
             return this
         }
 
-        /**
-         * Set write timeout millis
-         * 写入超时
-         *
-         * @param writeTimeoutMillis 毫秒
-         * @return
-         */
+        /** Limits upload inactivity and waiting for in-flight reads before rewind. Zero disables the limit. */
         fun setWriteTimeoutMillis(writeTimeoutMillis: Long): Builder {
             check(writeTimeoutMillis >= 0) {
                 "Write timeout mustn't be negative!"
@@ -123,22 +110,20 @@ class CronetClient private constructor(
             return this
         }
 
-        /**
-         * Set callback executor service
-         *
-         * @param callbackExecutorService
-         * @return
-         */
+        /** Shares concurrency limits and cancellation across clients using this dispatcher. */
+        fun setDispatcher(dispatcher: Dispatcher): Builder = apply {
+            this.dispatcher = dispatcher
+        }
+
+        /** Supplies the default dispatcher's executor. An explicit [setDispatcher] takes precedence. */
         fun setCallbackExecutorService(callbackExecutorService: ExecutorService): Builder {
             this.callbackExecutorService = callbackExecutorService
             return this
         }
 
         /**
-         * Set call timeout millis
-         *
-         * @param callTimeoutMillis milliseconds 毫秒
-         * @return
+         * Total time from enqueue or execute through response body EOF or close, including
+         * queueing, cookies, redirects, uploads and pauses. Zero (the default) disables this limit.
          */
         fun setCallTimeoutMillis(callTimeoutMillis: Long): Builder {
             check(callTimeoutMillis >= 0) {
@@ -240,7 +225,6 @@ class CronetClient private constructor(
         fun build(): CronetClient {
             return CronetClient(
                 cronetEngine,
-                callbackExecutorService ?: fixedThreadPool,
                 readTimeoutMillis,
                 writeTimeoutMillis,
                 callTimeoutMillis,
@@ -249,13 +233,12 @@ class CronetClient private constructor(
                 interceptors,
                 requestFinishedInfoListener,
                 networkHandle,
-                annotationList
+                annotationList,
+                dispatcher ?: callbackExecutorService?.let(::Dispatcher) ?: Dispatcher()
             )
         }
 
-        companion object {
-            private val fixedThreadPool = Executors.newFixedThreadPool(4)
-        }
+        companion object
     }
 
 }

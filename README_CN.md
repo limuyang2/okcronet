@@ -80,6 +80,12 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
     }
 ```
 
+## 调度与超时
+
+`enqueue()` 默认最多并发 64 个请求，每个原始主机最多 16 个。可以通过 `setDispatcher()` 传入自定义调度器，调整 `Dispatcher.maxRequests` 和 `maxRequestsPerHost`。调度器按入队顺序扫描，跳过已满额的主机，回调返回后释放并发名额。`execute()` 在调用线程执行。
+
+`setCallTimeoutMillis()` 默认值为 `0L`，即不限总时长。总超时与 `call.timeout()` 设置的截止时间取较早者，覆盖排队、Cookie、重定向、上传和下载，直到正文读到 EOF 或关闭，暂停期间仍计时。`onResponse` 交付响应后，超时会在读取正文时抛出 `CronetTimeoutException`。
+
 ## GET
 ```kotlin
     // 创建 CronetClient

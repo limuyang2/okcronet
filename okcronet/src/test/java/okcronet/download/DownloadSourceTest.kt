@@ -200,7 +200,7 @@ class DownloadSourceTest {
     @Test
     fun uploadTimeIsSeparateFromResponseHeaderTimeout() {
         val callback = SourceCallback(100)
-        val supplied = callback.waitForUpload()
+        val supplied = callback.waitForUpload(0)
         val waiting = CountDownLatch(1)
         val task = FutureTask {
             waiting.countDown()
@@ -211,7 +211,7 @@ class DownloadSourceTest {
         try {
             assertThrows(TimeoutException::class.java) { task.get(200, TimeUnit.MILLISECONDS) }
         } finally {
-            supplied()
+            supplied(true)
         }
         assertTrue(task.get(2, TimeUnit.SECONDS) is CronetTimeoutException)
         assertTrue(callback.sourceFuture.isDone)
@@ -296,7 +296,7 @@ class DownloadSourceTest {
         network.start()
         callback.downloadControl!!.pause()
         callback.source.timeout().deadline(40, TimeUnit.MILLISECONDS)
-        assertThrows(InterruptedIOException::class.java) { callback.source.read(Buffer(), 1) }
+        assertThrows(CronetTimeoutException::class.java) { callback.source.read(Buffer(), 1) }
         assertEquals(0, network.reads)
         assertEquals(1, network.cancels)
     }
@@ -336,7 +336,7 @@ class DownloadSourceTest {
         network.start()
         val task = FutureTask {
             val e = runCatching { callback.source.read(Buffer(), 8) }.exceptionOrNull()
-            e is InterruptedIOException && Thread.currentThread().isInterrupted
+            e?.javaClass == InterruptedIOException::class.java && Thread.currentThread().isInterrupted
         }
         val thread = Thread(task).apply { start() }
         assertTrue(network.submitted.await(2, TimeUnit.SECONDS))

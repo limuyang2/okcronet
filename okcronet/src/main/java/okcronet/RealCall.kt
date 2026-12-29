@@ -25,159 +25,199 @@ package okcronet
 
 import okcronet.http.Request
 import okcronet.http.Response
+import okcronet.upload.UploadReaderFactory
 import okio.AsyncTimeout
 import okio.Timeout
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * @author 李沐阳
- * @date 2023/5/11
- * @description 使用 Cronet 发起请求
- */
 internal class RealCall(
     private val client: CronetClient,
-    /** 应用程序的原始请求，不受重定向或身份验证标头的影响.
-     * The application's original request, unaffected by the redirect or authentication headers. */
     private val request: Request
 ) : Call {
+    private enum class State { ACTIVE, USER, TIMEOUT, FINISHED }
+
+    private val lifecycle = Any()
+    private val network = CallCronetInterceptor(client)
+    private val dispatcher = client.dispatcher
+    private val uploadClaimed = AtomicBoolean()
+    private val timeout = object : AsyncTimeout() {
+        override fun timedOut() {
+            cancel(State.TIMEOUT)
+        }
+    }.apply { timeout(client.callTimeoutMillis, TimeUnit.MILLISECONDS) }
 
     @Volatile
-    private var callCronetInterceptor: CallCronetInterceptor? = null
+    private var state = State.ACTIVE
 
-    private val executed = AtomicBoolean(false)
+    @Volatile
+    override var isExecuted = false
+        private set
 
-    private val canceled = AtomicBoolean(false)
-
-    private val timeout: AsyncTimeout = object : AsyncTimeout() {
-        override fun timedOut() {
-            this@RealCall.cancel()
-        }
-    }
-
-    init {
-        timeout.timeout(client.callTimeoutMillis, TimeUnit.MILLISECONDS)
-    }
-
-    override fun request(): Request = request
-
-    override fun execute(): Response {
-        evaluateExecutionPreconditions()
-        timeout.enter()
-        client.dispatcher.add(this)
-        return runRegisteredCall()
-    }
-
-    private fun runRegisteredCall(): Response {
-        try {
-            if (isCanceled) throw IOException("Request canceled")
-            return getResponseWithInterceptorChain()
-        } finally {
-            timeout.exit()
-            client.dispatcher.finished(this)
-        }
-    }
-
-    override fun enqueue(responseCallback: Callback) {
-        evaluateExecutionPreconditions()
-        timeout.enter()
-
-        client.dispatcher.add(this)
-        val taskStarted = AtomicBoolean()
-        val task = Runnable {
-            taskStarted.set(true)
-            val response = try {
-                runRegisteredCall()
-            } catch (e: Exception) {
-                responseCallback.onFailure(this, e as? IOException ?: IOException(e))
-                return@Runnable
-            }
-
-            // Once delivered, a consumer exception cannot turn into a second callback.
-            try {
-                responseCallback.onResponse(this, response)
-            } catch (_: IOException) {
-                response.close()
-            } catch (e: Throwable) {
-                response.close()
-                throw e
-            }
-        }
-        try {
-            client.responseCallbackExecutor.execute(task)
-        } catch (e: RejectedExecutionException) {
-            // A caller-provided executor can run the callback inline.
-            if (taskStarted.get()) throw e
-            timeout.exit()
-            client.dispatcher.finished(this)
-            responseCallback.onFailure(this, IOException("Callback executor rejected request", e))
-        }
-    }
-
-    override fun cancel() {
-        if (!canceled.getAndSet(true)) {
-            callCronetInterceptor?.cancel()
-            timeout.exit()
-        }
-    }
-
-    override val isExecuted: Boolean
-        get() = executed.get()
+    internal var effectiveDeadlineNanos: Long? = null
+        private set
 
     override val isCanceled: Boolean
-        get() = canceled.get()
+        get() = when (state) {
+            State.USER, State.TIMEOUT -> true
+            else -> false
+        }
+
+    override fun request(): Request = request
 
     override fun timeout(): Timeout = timeout
 
     override fun clone(): Call = RealCall(client, request)
 
-
-    /**
-     * 链式处理拦截器，从中获取 Response
-     */
-    private fun getResponseWithInterceptorChain(): Response {
-        val interceptors = ArrayList<Interceptor>(client.interceptors.size + 1)
-        interceptors += client.interceptors
-        callCronetInterceptor = CallCronetInterceptor(client).apply {
-            interceptors += this
+    private fun start() = synchronized(lifecycle) {
+        check(!isExecuted) { "Already Executed" }
+        isExecuted = true
+        if (state != State.ACTIVE) return@synchronized
+        val now = System.nanoTime()
+        val duration = timeout.timeoutNanos()
+        val deadline = if (timeout.hasDeadline()) timeout.deadlineNanoTime() else null
+        // Compare relative durations because the monotonic clock can wrap.
+        effectiveDeadlineNanos = when {
+            duration == 0L -> deadline
+            deadline == null -> now + duration
+            else -> now + minOf(duration, deadline - now)
         }
+        timeout.enter()
+    }
 
-        val chain = RealInterceptorChain(
-            call = this,
-            interceptors = interceptors,
-            index = 0,
-            request = request,
-        )
-
+    override fun execute(): Response {
+        start()
+        dispatcher.add(this)
         return try {
-            chain.proceed(request)
-        } catch (failure: Throwable) {
-            // An application interceptor may reject a response after proceed() returned.
-            // The caller never receives it, so release all outstanding response sources.
-            callCronetInterceptor?.cancel()
-            throw failure
+            getResponseWithInterceptorChain()
+        } finally {
+            dispatcher.finished(this)
         }
     }
 
-    /**
-     * 验证调用是否可以执行，并将调用的状态设置为“正在执行”。
-     *
-     * @throws IllegalStateException 如果请求已经被执行。
-     * @throws IOException 如果请求被取消
-     */
-    @Throws(IOException::class)
-    private fun evaluateExecutionPreconditions() {
-        if (canceled.get()) {
-            throw IOException("Can't execute canceled requests")
+    override fun enqueue(responseCallback: Callback) {
+        start()
+        dispatcher.enqueue(AsyncCall(responseCallback))
+    }
+
+    override fun cancel() = cancel(State.USER)
+
+    private fun cancel(reason: State) {
+        if (!terminate(reason)) return
+        if (!isExecuted) releaseUnusedUpload()
+        dispatcher.cancelQueued(this)
+        network.cancel(checkNotNull(cancellationException()))
+    }
+
+    private fun expired() = effectiveDeadlineNanos?.let { it - System.nanoTime() <= 0L } == true
+
+    private fun terminate(result: State): Boolean = synchronized(lifecycle) {
+        if (state != State.ACTIVE) return false
+        // exit() can observe the timeout before the watchdog invokes timedOut().
+        val timedOut = isExecuted && timeout.exit()
+        state = if (timedOut || expired()) State.TIMEOUT else result
+        true
+    }
+
+    internal fun cancellationException(): IOException? {
+        if (state == State.ACTIVE && expired()) cancel(State.TIMEOUT)
+        return when (state) {
+            State.USER -> IOException("Request canceled")
+            State.TIMEOUT -> CronetTimeoutException()
+            else -> null
         }
-        check(!executed.getAndSet(true)) {
-            "Already Executed"
+    }
+
+    internal fun bodyEnded() {
+        terminate(State.FINISHED)
+    }
+
+    internal fun claimUpload() {
+        uploadClaimed.set(true)
+    }
+
+    private fun releaseUnusedUpload() {
+        val body = request.body ?: return
+        if (uploadClaimed.compareAndSet(false, true)) UploadReaderFactory.closeDescriptors(body)
+    }
+
+    private fun getResponseWithInterceptorChain(): Response {
+        try {
+            cancellationException()?.let { throw it }
+            val chain = RealInterceptorChain(this, client.interceptors + network, 0, request)
+            val response = chain.proceed(request)
+            if (network.finishChain()) terminate(State.FINISHED)
+            cancellationException()?.let {
+                response.close()
+                throw it
+            }
+            return response
+        } catch (failure: Throwable) {
+            terminate(State.FINISHED)
+            // An interceptor may throw after proceed() without returning the response.
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            val error = cancellationException() ?: when (failure) {
+                is InterruptedException -> InterruptedIOException("Request interrupted").apply { initCause(failure) }
+                else -> failure
+            }
+            network.cancel(error as? IOException ?: IOException(error))
+            throw error
+        } finally {
+            releaseUnusedUpload()
         }
-        callCronetInterceptor?.urlRequest?.let {
-            check(!it.isDone) {
-                "The request was successfully started and is now finished (completed, canceled, or failed)"
+    }
+
+    internal inner class AsyncCall(private val callback: Callback) : Runnable {
+        val call: RealCall get() = this@RealCall
+        val host: String get() = request.url.host
+        private val taskStarted = AtomicBoolean()
+
+        fun notifyCanceled() {
+            releaseUnusedUpload()
+            callback.onFailure(call, checkNotNull(cancellationException()))
+        }
+
+        fun executeOn(executor: Executor) {
+            try {
+                executor.execute(this)
+            } catch (e: RejectedExecutionException) {
+                // A caller-provided executor can run a throwing callback inline.
+                if (taskStarted.get()) throw e
+                try {
+                    terminate(State.FINISHED)
+                    releaseUnusedUpload()
+                    val error = cancellationException() ?: IOException("Callback executor rejected request", e)
+                    callback.onFailure(call, error)
+                } finally {
+                    dispatcher.finished(this)
+                }
+            }
+        }
+
+        override fun run() {
+            taskStarted.set(true)
+            try {
+                val response = try {
+                    getResponseWithInterceptorChain()
+                } catch (e: Exception) {
+                    callback.onFailure(call, e as? IOException ?: IOException(e))
+                    return
+                }
+                // Once delivered, a consumer exception cannot turn into a second callback.
+                try {
+                    callback.onResponse(call, response)
+                } catch (_: IOException) {
+                    response.close()
+                } catch (e: Throwable) {
+                    response.close()
+                    throw e
+                }
+            } finally {
+                dispatcher.finished(this)
             }
         }
     }

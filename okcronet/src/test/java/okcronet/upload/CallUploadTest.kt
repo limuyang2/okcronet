@@ -1,11 +1,13 @@
 package okcronet.upload
 
 import okcronet.CronetClient
+import okcronet.CronetTimeoutException
 import okcronet.download.FakeRequest
 import okcronet.download.Info
 import okcronet.download.TestEngine
 import okcronet.http.Request
 import okcronet.http.RequestBody
+import okcronet.http.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.chromium.net.UploadDataSink
 import org.junit.Assert.assertEquals
@@ -76,6 +78,42 @@ class CallUploadTest {
     }
 
     @Test
+    fun uploadProgressRefreshesWriteBudgetBeforeHeaderWaitStarts() {
+        val engine = TestEngine { callback ->
+            val provider = checkNotNull(upload)
+            object : FakeRequest(callback, byteArrayOf()) {
+                override fun start() {
+                    CompletableFuture.runAsync {
+                        provider.use {
+                            repeat(5) {
+                                Thread.sleep(60)
+                                provider.read(Sink(), ByteBuffer.allocate(1))
+                            }
+                        }
+                        callback.onResponseStarted(this, info)
+                    }
+                }
+            }
+        }
+        val client = CronetClient.Builder(engine).setWriteTimeoutMillis(200).setReadTimeoutMillis(100).build()
+        client.newCall(builder.post("hello".toRequestBody()).build()).execute().use {
+            assertEquals(200, it.code)
+        }
+    }
+
+    @Test
+    fun stalledProviderTimesOutEvenWhenCronetNeverRequestsBytes() {
+        val engine = TestEngine { callback ->
+            object : FakeRequest(callback, byteArrayOf()) {
+                override fun start() = Unit
+            }
+        }
+        val client = CronetClient.Builder(engine).setWriteTimeoutMillis(80).setReadTimeoutMillis(0).build()
+        val call = client.newCall(builder.post("hello".toRequestBody()).build())
+        assertThrows(CronetTimeoutException::class.java) { call.execute() }
+    }
+
+    @Test
     fun rewindWaitsForInFlightReadAndRetiredProviderCannotAdvanceTheReader() {
         val reading = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -98,6 +136,10 @@ class CallUploadTest {
         try {
             assertTrue(reading.await(2, TimeUnit.SECONDS))
             first.close()
+            assertThrows(CronetTimeoutException::class.java) { upload.rewind(writeTimeoutMillis = 50) }
+            assertThrows(CronetTimeoutException::class.java) {
+                upload.rewind(deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50))
+            }
             val rewind = CompletableFuture.runAsync { upload.rewind() }
             assertThrows(TimeoutException::class.java) { rewind.get(100, TimeUnit.MILLISECONDS) }
             resume.countDown()
@@ -113,6 +155,25 @@ class CallUploadTest {
             upload.cancel()
         }
         assertEquals(1, closes.get())
+    }
+
+    @Test
+    fun cancellationDoesNotWaitForRewindIo() {
+        val rewinding = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val upload = CallUpload(object : UploadReader {
+            override val contentLength = 1L
+            override fun read(target: ByteBuffer) = error("unexpected read")
+            override fun rewind() {
+                rewinding.countDown()
+                assertTrue(closed.await(2, TimeUnit.SECONDS))
+            }
+            override fun close() = closed.countDown()
+        })
+        val rewind = CompletableFuture.runAsync { upload.rewind() }
+        assertTrue(rewinding.await(2, TimeUnit.SECONDS))
+        upload.cancel()
+        rewind.get(3, TimeUnit.SECONDS)
     }
 
     @Test
@@ -155,7 +216,7 @@ class CallUploadTest {
         try {
             assertTrue(redirect.await(3, TimeUnit.SECONDS))
             call.cancel()
-            assertTrue(result.get(2, TimeUnit.SECONDS) is IOException)
+            assertEquals("Request canceled", result.get(2, TimeUnit.SECONDS)?.message)
             assertTrue(stopped.await(2, TimeUnit.SECONDS))
             assertTrue(read.get(2, TimeUnit.SECONDS) is IOException)
         } finally {

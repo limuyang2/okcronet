@@ -73,6 +73,12 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
     }
 ```
 
+## Scheduling and timeouts
+
+`enqueue()` runs up to 64 calls at once and 16 per original host. Set `Dispatcher.maxRequests` and `maxRequestsPerHost` on a dispatcher passed to `setDispatcher()` to customize these limits. Calls run in queue order, skipping hosts at capacity. The slot is released when the callback returns. `execute()` runs on the calling thread.
+
+`setCallTimeoutMillis()` defaults to `0L` (unlimited). The earlier of this limit and a deadline set on `call.timeout()` covers queueing, cookies, redirects, upload and download through body EOF or close, including pauses. After `onResponse`, a timeout raises `CronetTimeoutException` during body reads.
+
 ## GET
 ```kotlin
     // Create CronetClient

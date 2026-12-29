@@ -46,6 +46,8 @@ import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
 
@@ -58,20 +60,44 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     private val activeUpload = AtomicReference<CallUpload?>()
     private val pendingTask = AtomicReference<FutureTask<*>?>()
     private val downloads = mutableSetOf<SourceCallback>()
+    private var chainFinished = false
     private var progressConfig: UploadProgressConfig? = null
     @Volatile
     private var progress: UploadProgressDispatcher? = null
 
-    internal fun cancel() {
+    internal fun cancel() = cancel(IOException("Request canceled"))
+
+    internal fun cancel(reason: IOException) {
+        // abort stores the reason before cancel() can synchronously invoke onCanceled.
+        val pending = synchronized(downloads) { downloads.toList() }
+        pending.forEach { it.abort(reason) }
         pendingTask.get()?.cancel(true)
         activeUpload.get()?.cancel()
         progress?.cancel()
-        val pending = synchronized(downloads) { downloads.toList() }
-        pending.forEach { it.abort(IOException("Request canceled")) }
+    }
+
+    // A closed redirect or an earlier proceed() may be followed by another download.
+    internal fun finishChain(): Boolean = synchronized(downloads) {
+        chainFinished = true
+        downloads.isEmpty()
+    }
+
+    private val Call.deadlineNanos: Long?
+        get() = if (this is RealCall) effectiveDeadlineNanos else timeout().run {
+            if (hasDeadline()) deadlineNanoTime() else null
+        }
+
+    private fun Call.checkCanceled() {
+        if (this is RealCall) {
+            cancellationException()?.let { throw it }
+        } else if (isCanceled) {
+            throw IOException("Request canceled")
+        }
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val call = chain.call()
+        call.checkCanceled()
         val original = chain.request()
         val upload = original.body?.let { body ->
             val length = original.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -80,6 +106,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 progressConfig = config
                 progress = config?.let { UploadProgressDispatcher(call, it) }
             }
+            (call as? RealCall)?.claimUpload()
             CallUpload(UploadReaderFactory.open(body, client.writeTimeoutMillis, length)).also {
                 it.onClosed = { activeUpload.compareAndSet(it, null) }
             }
@@ -128,7 +155,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 if (request.body == null) {
                     upload.close()
                 } else {
-                    upload.rewind()
+                    upload.rewind(client.writeTimeoutMillis, call.deadlineNanos)
                 }
             }
         }
@@ -152,9 +179,11 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         val task = FutureTask(block)
         pendingTask.set(task)
         try {
-            if (call.isCanceled) throw IOException("Request canceled")
+            call.checkCanceled()
             executor.execute(task)
-            return task.get()
+            return task.get(remainingNanos(client.readTimeoutMillis, call.deadlineNanos), TimeUnit.NANOSECONDS)
+        } catch (_: TimeoutException) {
+            throw CronetTimeoutException("Cookie load timed out")
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw InterruptedIOException("Request interrupted").apply { initCause(e) }
@@ -178,35 +207,42 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         callback: ResponseCallback,
         upload: ReaderUploadDataProvider?
     ): Response {
-        if (call.timeout().hasDeadline()) callback.deadlineNanos = call.timeout().deadlineNanoTime()
+        callback.deadlineNanos = call.deadlineNanos
+        callback.call = call as? RealCall
         callback.progress = request.tag(DownloadProgressConfig::class)?.dispatcher(call)
         callback.onBodyEnd = {
-            synchronized(downloads) { downloads.remove(callback) }
+            val finished = synchronized(downloads) {
+                downloads.remove(callback)
+                chainFinished && downloads.isEmpty()
+            }
+            if (finished) (call as? RealCall)?.bodyEnded()
             client.dispatcher.released(callback)
         }
         client.dispatcher.track(callback, call)
         synchronized(downloads) { downloads.add(callback) }
         try {
-            if (call.isCanceled) throw IOException("Request canceled")
+            call.checkCanceled()
             val urlRequestBuilder = newRequestBuilder(request, callback, headers)
             if (upload != null) {
-                upload.onBodySupplied = callback.waitForUpload()
+                upload.onProgress = callback.waitForUpload(client.writeTimeoutMillis)
+                upload.onTimeout = callback::abort
                 progress?.let(upload::observe)
                 urlRequestBuilder.setUploadDataProvider(upload, upload.executor)
             }
             val activeRequest = urlRequestBuilder.build()
             callback.bind(activeRequest)
             urlRequest = activeRequest
-            if (call.isCanceled) throw IOException("Request canceled")
+            call.checkCanceled()
             activeRequest.start()
             // Cronet ignores cancellation before start(). Cover a concurrent cancel().
             if (call.isCanceled) {
-                activeRequest.cancel()
+                callback.abort((call as? RealCall)?.cancellationException() ?: IOException("Request canceled"))
+                if (!activeRequest.isDone) activeRequest.cancel()
             } else {
                 upload?.onRequestStarted()
             }
             val response = callback.response
-            if (call.isCanceled) throw IOException("Request canceled")
+            call.checkCanceled()
             return response
         } catch (failure: Throwable) {
             callback.abort(failure as? IOException ?: IOException(failure))

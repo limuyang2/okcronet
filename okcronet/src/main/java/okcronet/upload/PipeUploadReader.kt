@@ -23,6 +23,7 @@
  */
 package okcronet.upload
 
+import okcronet.CronetTimeoutException
 import okcronet.http.FileDescriptorRequestBody
 import okcronet.http.RequestBody
 import okio.Buffer
@@ -113,7 +114,7 @@ internal class PipeUploadReader(
             return pipe.source.read(pending, BUFFER_SIZE) != -1L
         } catch (e: InterruptedIOException) {
             if (Thread.currentThread().isInterrupted) throw e
-            throw IOException("Upload timed out", TimeoutException(e.message))
+            throw CronetTimeoutException("Upload timed out").apply { initCause(TimeoutException(e.message)) }
         } catch (e: IOException) {
             val cause = failure ?: throw e
             throw IOException("Request body write failed", cause)

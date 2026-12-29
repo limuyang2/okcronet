@@ -16,7 +16,6 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
-import java.io.InterruptedIOException
 import java.net.URL
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -114,7 +113,8 @@ class DownloadCallTest {
         call.timeout().deadline(300, TimeUnit.MILLISECONDS)
         call.execute().use { response ->
             assertTrue(response.downloadControl!!.pause())
-            assertThrows(InterruptedIOException::class.java) { response.body!!.source().readByte() }
+            assertThrows(CronetTimeoutException::class.java) { response.body!!.source().readByte() }
+            assertTrue(call.isCanceled)
         }
     }
 
@@ -137,7 +137,7 @@ class DownloadCallTest {
             })
             client.cancelAll()
             gate.countDown()
-            failure.get(2, TimeUnit.SECONDS)
+            assertEquals("Request canceled", failure.get(2, TimeUnit.SECONDS).message)
             assertTrue(call.isCanceled)
             assertEquals(0, networkCalls.get())
         } finally {

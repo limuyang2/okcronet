@@ -1,5 +1,7 @@
 package okcronet.upload
 
+import okcronet.CronetTimeoutException
+import okcronet.remainingNanos
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -35,20 +37,24 @@ internal class CallUpload(private val reader: UploadReader) : Closeable {
         if (closeNow) closeAsync()
     }
 
-    fun rewind() {
+    fun rewind(writeTimeoutMillis: Long = 0, deadlineNanos: Long? = null) {
+        val start = System.nanoTime()
         lock.withLock {
-            while (inFlight > 0) {
+            while (true) {
                 if (closed.get()) throw IOException("Upload closed")
+                val remaining = remainingNanos(writeTimeoutMillis, deadlineNanos, start)
+                if (remaining <= 0L) throw CronetTimeoutException("Upload rewind timed out")
+                if (inFlight == 0) break
                 try {
-                    idle.await()
+                    idle.awaitNanos(remaining)
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw InterruptedIOException("Upload rewind interrupted").apply { initCause(e) }
                 }
             }
-            if (closed.get()) throw IOException("Upload closed")
-            reader.rewind()
         }
+        // File I/O must never hold the lock used to cancel and wake a stalled upload.
+        reader.rewind()
     }
 
     private inner class Lease : UploadReader {

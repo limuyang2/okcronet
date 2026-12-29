@@ -146,6 +146,28 @@ class CookieExecutorTest {
     }
 
     @Test
+    fun readTimeoutRemovesQueuedLoadsWithoutACallTimeout() {
+        val occupied = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        repeat(2) {
+            cookieReads.execute {
+                occupied.countDown()
+                release.await(3, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            assertTrue(occupied.await(2, TimeUnit.SECONDS))
+            val call = CronetClient.Builder(TestEngine { error("unexpected network") })
+                .setReadTimeoutMillis(60).setCookieJar(jar).build().newCall(request)
+            assertThrows(CronetTimeoutException::class.java) { call.execute() }
+            assertTrue(cookieReads.queue.isEmpty())
+            assertFalse(call.isCanceled)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
     fun cancellationAndCallTimeoutReleaseBlockedLoadAndSave() {
         for (load in listOf(true, false)) {
             for (timeout in listOf(0L, 300L)) {
@@ -175,7 +197,9 @@ class CookieExecutorTest {
                 try {
                     assertTrue(entered.await(2, TimeUnit.SECONDS))
                     if (timeout == 0L) call.cancel()
-                    assertTrue(result.get(2, TimeUnit.SECONDS) is IOException)
+                    val error = result.get(2, TimeUnit.SECONDS)
+                    if (timeout == 0L) assertEquals("Request canceled", error?.message)
+                    else assertTrue(error is CronetTimeoutException)
                     assertTrue(call.isCanceled)
                     assertTrue(interrupted.await(2, TimeUnit.SECONDS))
                 } finally {

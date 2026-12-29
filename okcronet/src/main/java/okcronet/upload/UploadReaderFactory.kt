@@ -66,12 +66,12 @@ internal object UploadReaderFactory {
         }
     }
 
-    private fun closeDescriptors(body: RequestBody, failure: Throwable) {
+    fun closeDescriptors(body: RequestBody, failure: Throwable? = null) {
         when (body) {
             is FileDescriptorRequestBody -> try {
                 body.descriptor.close()
             } catch (e: IOException) {
-                failure.addSuppressed(e)
+                failure?.addSuppressed(e)
             }
             is MultipartBody -> body.parts.forEach { closeDescriptors(it.body, failure) }
         }

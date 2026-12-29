@@ -40,14 +40,15 @@ import java.io.OutputStream
 import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.locks.ReentrantLock
 import java.util.logging.Logger
+import kotlin.concurrent.withLock
 
 /** Adapts a Cronet request to a single-consumer Okio source. */
 open class SourceCallback(
@@ -75,13 +76,38 @@ open class SourceCallback(
     internal var redirectLocation: String? = null
         private set
     internal var deadlineNanos: Long? = null
-    private var uploadPending: CountDownLatch? = null
+    internal var call: RealCall? = null
+    private var uploadPending: UploadWait? = null
     internal val bufferedSource by lazy { source.buffer() }
 
-    internal fun waitForUpload(): () -> Unit {
-        val pending = CountDownLatch(1)
-        uploadPending = pending
-        return pending::countDown
+    internal fun waitForUpload(timeoutMillis: Long): (Boolean) -> Unit =
+        UploadWait(timeoutMillis).also { uploadPending = it }::progress
+
+    // Cronet can rewind an upload after we have already started waiting for headers.
+    private inner class UploadWait(private val writeTimeoutMillis: Long) {
+        private val lock = ReentrantLock()
+        private val changed = lock.newCondition()
+        private var supplied = false
+        private var since = System.nanoTime()
+
+        fun progress(complete: Boolean) = lock.withLock {
+            since = System.nanoTime()
+            if (supplied != complete) {
+                supplied = complete
+                changed.signalAll()
+            }
+        }
+
+        fun published() = lock.withLock { changed.signalAll() }
+
+        fun await(future: Future<*>) = lock.withLock {
+            while (!future.isDone) {
+                val limit = if (supplied) readTimeoutMillis else writeTimeoutMillis
+                val wait = remainingNanos(limit, deadlineNanos, since)
+                if (wait <= 0L) throw TimeoutException()
+                changed.awaitNanos(wait)
+            }
+        }
     }
 
     internal var progress: TransferProgressDispatcher? = null
@@ -113,22 +139,16 @@ open class SourceCallback(
 
     private fun <T> await(future: Future<T>): T {
         try {
-            // Upload requests have their own write and call budgets. Waiting for an
-            // upload to finish must not consume the download header timeout.
-            uploadPending?.await()
-            return if (readTimeoutMillis > 0L) {
-                future.get(readTimeoutMillis, TimeUnit.MILLISECONDS)
-            } else {
-                future.get()
-            }
+            uploadPending?.await(future)
+            return future.get(remainingNanos(readTimeoutMillis, deadlineNanos), TimeUnit.NANOSECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             val interrupted = InterruptedIOException("Interrupted waiting for response headers")
             interrupted.initCause(e)
             abort(interrupted)
             throw interrupted
-        } catch (_: TimeoutException) {
-            val timeout = CronetTimeoutException()
+        } catch (e: TimeoutException) {
+            val timeout = call?.cancellationException() ?: CronetTimeoutException().apply { initCause(e) }
             abort(timeout)
             throw timeout
         } catch (e: ExecutionException) {
@@ -204,7 +224,7 @@ open class SourceCallback(
             responseLength = if (redirect) 0L else decodedLength(info)
             CronetResponseSource(
                 request, readTimeoutMillis, responseLength, redirect,
-                if (redirectLocation == null) progress else null
+                if (redirectLocation == null) progress else null, call
             ) { onBodyEnd?.invoke() }.also { source ->
                 deadlineNanos?.let { source.timeout().deadlineNanoTime(it) }
                 // Either future may immediately resume a consumer that calls read().
@@ -215,7 +235,7 @@ open class SourceCallback(
             if (!redirect) request.cancel()
             return
         }
-        uploadPending?.countDown()
+        uploadPending?.progress(complete = true)
         val jar = cookieJar
         val setCookies = info.setCookieHeaderValues()
         if (jar == null || jar === CookieJar.NO_COOKIES || info.wasCached() || setCookies.isEmpty()) {
@@ -261,6 +281,7 @@ open class SourceCallback(
     private fun publishFutures(stream: CronetResponseSource, info: UrlResponseInfo) {
         val hasSource = sourceFuture.complete(stream)
         val hasInfo = urlResponseInfoFuture.complete(info)
+        uploadPending?.published()
         if (!hasSource || !hasInfo) stream.cancel(IOException("Response future canceled"))
     }
 
@@ -330,7 +351,7 @@ open class SourceCallback(
     private fun failWaitingConsumers(error: IOException) {
         if (!sourceFuture.isDone) sourceFuture.completeExceptionally(error)
         if (!urlResponseInfoFuture.isDone) urlResponseInfoFuture.completeExceptionally(error)
-        uploadPending?.countDown()
+        uploadPending?.published()
         cookieSave?.let {
             it.cancel(true)
             cookieWrites.remove(it)

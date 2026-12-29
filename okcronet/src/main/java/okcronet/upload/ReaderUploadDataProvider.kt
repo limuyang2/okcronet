@@ -23,6 +23,7 @@
  */
 package okcronet.upload
 
+import okcronet.CronetTimeoutException
 import okcronet.DirectExecutor
 import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
@@ -60,7 +61,10 @@ internal class ReaderUploadDataProvider(
     private var attempt = 0
     private var started = false
     private var lengthAccepted = false
-    var onBodySupplied: (() -> Unit)? = null
+    @Volatile
+    private var timeout: CronetTimeoutException? = null
+    var onProgress: ((Boolean) -> Unit)? = null
+    var onTimeout: ((CronetTimeoutException) -> Unit)? = null
 
     fun observe(dispatcher: UploadProgressDispatcher) {
         progress = dispatcher
@@ -90,7 +94,7 @@ internal class ReaderUploadDataProvider(
         if (started && lengthAccepted && !finished) {
             finished = true
             progress?.record(attempt, 0L, true)
-            onBodySupplied?.invoke()
+            onProgress?.invoke(true)
         }
     }
 
@@ -123,18 +127,22 @@ internal class ReaderUploadDataProvider(
                 false
             }
         } catch (e: Exception) {
-            closeAfterFailure(e)
-            uploadDataSink.onReadError(e)
+            // The call's idle timer may close a blocked reader just before its own timer fires.
+            val error = timeout ?: e
+            closeAfterFailure(error)
+            if (error is CronetTimeoutException) onTimeout?.invoke(error)
+            uploadDataSink.onReadError(error)
             return
         }
         progress?.record(attempt, bytesRead, finished)
-        if (finished) onBodySupplied?.invoke()
+        onProgress?.invoke(finished)
         uploadDataSink.onReadSucceeded(finalChunk)
     }
 
     override fun rewind(uploadDataSink: UploadDataSink) {
         try {
             checkOpen()
+            onProgress?.invoke(false)
             reader.rewind()
             checkOpen()
             bytesRead = 0L
@@ -144,12 +152,11 @@ internal class ReaderUploadDataProvider(
             uploadDataSink.onRewindError(e)
             return
         }
-        progress?.let {
-            attempt = it.begin(contentLength)
-            if (contentLength == 0L) {
-                finished = true
-                it.record(attempt, 0L, true)
-            }
+        progress?.let { attempt = it.begin(contentLength) }
+        if (contentLength == 0L) {
+            finished = true
+            progress?.record(attempt, 0L, true)
+            onProgress?.invoke(true)
         }
         uploadDataSink.onRewindSucceeded()
     }
@@ -159,6 +166,7 @@ internal class ReaderUploadDataProvider(
     }
 
     fun closeAfterFailure(failure: Throwable) {
+        if (failure is CronetTimeoutException) timeout = failure
         progress?.abort(attempt)
         try {
             close()

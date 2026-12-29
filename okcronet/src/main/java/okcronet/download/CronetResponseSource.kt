@@ -25,6 +25,7 @@ package okcronet.download
 
 import okcronet.CronetTimeoutException
 import okcronet.DownloadControl
+import okcronet.RealCall
 import okcronet.transfer.TransferProgressDispatcher
 import okio.Buffer
 import okio.Source
@@ -45,6 +46,7 @@ internal class CronetResponseSource(
     private val length: Long,
     synthetic: Boolean = false,
     private val progress: TransferProgressDispatcher? = null,
+    private val call: RealCall? = null,
     private val onEnd: () -> Unit = {}
 ) : Source, DownloadControl {
     private val lock = ReentrantLock()
@@ -141,8 +143,11 @@ internal class CronetResponseSource(
             if (count == -1L) finish(true)
             return count
         } catch (e: IOException) {
-            cancel(e)
-            throw e
+            // The reader can observe the deadline before the watchdog. Claim the cause
+            // before cancel() releases the last body and finishes the call.
+            val error = call?.cancellationException() ?: e
+            cancel(error)
+            throw error
         } finally {
             lock.withLock { reading = false }
         }
@@ -155,7 +160,10 @@ internal class CronetResponseSource(
             val submit = lock.withLock {
                 canceled?.let { throw it }
                 if (closed) throw IOException("Response source closed")
-                timeout.throwIfReached()
+                if (Thread.currentThread().isInterrupted) throw InterruptedIOException("interrupted")
+                if (timeout.hasDeadline() && timeout.deadlineNanoTime() - System.nanoTime() <= 0L) {
+                    throw CronetTimeoutException()
+                }
                 val current = front
                 if (!isPaused && current != null && current.hasRemaining()) {
                     return drain(current, sink, byteCount)

@@ -3,6 +3,7 @@ package io.github.limuyang2.okcronet
 import okcronet.Call
 import okcronet.Callback
 import okcronet.CronetClient
+import okcronet.CronetTimeoutException
 import okcronet.http.Request
 import okcronet.http.RequestBody
 import okcronet.http.Response
@@ -149,13 +150,14 @@ class UploadCancellationTest {
 
             assertTrue("Writer never started", writing.await(3, TimeUnit.SECONDS))
             if (timeoutMillis > 0) {
-                val readError = engine.readResult.get(3, TimeUnit.SECONDS)
-                assertTrue(readError?.cause is TimeoutException)
-                assertTrue(stopped.await(3, TimeUnit.SECONDS))
+                // The engine never reports a transport failure after an upload read error.
+                val error = result.get(3, TimeUnit.SECONDS)
+                assertTrue(error is CronetTimeoutException && error.cause is TimeoutException)
+                assertTrue(engine.readResult.get(3, TimeUnit.SECONDS)?.cause is TimeoutException)
+            } else {
+                call.cancel()
+                assertEquals("Request canceled", result.get(3, TimeUnit.SECONDS)?.message)
             }
-            // This engine defers the transport callback until the test cancels.
-            call.cancel()
-            assertTrue(result.get(3, TimeUnit.SECONDS) is IOException)
             assertTrue("Writer still waiting", stopped.await(3, TimeUnit.SECONDS))
             assertTrue(engine.readResult.get(3, TimeUnit.SECONDS) is IOException)
         } finally {

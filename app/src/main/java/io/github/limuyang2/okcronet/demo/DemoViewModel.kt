@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okcronet.Call
 import okcronet.CronetClient
+import okcronet.CronetTimeoutException
 import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody
 import okcronet.http.Request
@@ -215,10 +216,10 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Throwable) {
                 if (requestSeq.get() != token) return@launch
-                val message = if (call?.isCanceled == true) {
-                    "请求已取消"
-                } else {
-                    e.message ?: e.javaClass.simpleName
+                val message = when {
+                    e is CronetTimeoutException -> "请求超时"
+                    call?.isCanceled == true -> "请求已取消"
+                    else -> e.message ?: e.javaClass.simpleName
                 }
                 _requestState.update {
                     it.copy(isLoading = false, errorMessage = message)
@@ -477,12 +478,16 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Throwable) {
                 if (uploadSeq.get() != token) return@launch
-                val canceled = call?.isCanceled == true
+                val canceled = e !is CronetTimeoutException && call?.isCanceled == true
                 _uploadState.update { state ->
                     state.copy(
                         status = if (canceled) TransferStatus.Canceled else TransferStatus.Failed,
                         speedBytesPerSec = 0.0,
-                        errorMessage = if (canceled) null else (e.message ?: e.javaClass.simpleName),
+                        errorMessage = when {
+                            e is CronetTimeoutException -> "上传超时"
+                            canceled -> null
+                            else -> e.message ?: e.javaClass.simpleName
+                        },
                     )
                 }
             } finally {
