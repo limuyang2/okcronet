@@ -46,7 +46,6 @@ dependencies {
     implementation(libs.squareup.okio)
 
     compileOnly(libs.cronet.api)
-    testImplementation(libs.cronet.api)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }
