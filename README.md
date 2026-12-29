@@ -24,26 +24,29 @@ For answers about `okhttp`'s support for HTTP3/QUIC, you can view this [issues](
 # Import
 You need to reference both the OkCronet library and the Cronet library.
 ## okcronet Library:
-```
+```kotlin
 implementation("io.github.limuyang2:okcronet:2.0.1")
 ```
 
 ## Cronet Library:
-### Google Official Cronet:
-#### Way 1
-[Google Latest Version](https://maven.google.com/web/index.html?#org.chromium.net)
-```
-implementation("org.chromium.net:cronet-api:141.7340.3")
-implementation("org.chromium.net:cronet-common:141.7340.3")
-implementation("org.chromium.net:cronet-embedded:141.7340.3")
+Ensure `google()` is included in your repositories.
+
+### Google Official Cronet (Bundled):
+#### Way 1 (Google Maven, Recommended)
+[Latest Version (MvnRepository)](https://mvnrepository.com/artifact/org.chromium.net/cronet) · [Google Maven Index](https://dl.google.com/dl/android/maven2/org/chromium/net/group-index.xml)
+```kotlin
+// Cronet core API (also enables Android 14+ system HttpEngine & fallback; replaces deprecated cronet-api / cronet-common)
+implementation("org.chromium.net:cronet:500.1.0")
+// Bundled native .so implementation (no Google Play Services required; replaces deprecated cronet-embedded)
+implementation("org.chromium.net:cronet-bundled:500.1.0")
 ```
 #### Way 2
-The packages officially provided by Google are not the latest. If you want to use the latest version synchronized with `chromium`, you can visit the official storage bucket to obtain it.[google cloud](https://console.cloud.google.com/storage/browser/chromium-cronet/android;tab=objects?inv=1&invt=Abmz0w&prefix=&forceOnObjectsSortingFiltering=true)
-
+If you want a snapshot built directly from `chromium`, you can obtain it from the official storage bucket: [Google Cloud Storage](https://console.cloud.google.com/storage/browser/chromium-cronet/android;tab=objects?inv=1&invt=Abmz0w&prefix=&forceOnObjectsSortingFiltering=true)
 
 ### Google Play Cronet:
-Reference link - [android develop](https://developer.android.com/develop/connectivity/cronet/start#kts)
-```
+Reference link - [Android Developers](https://developer.android.com/develop/connectivity/cronet/start#kts)
+```kotlin
+implementation("org.chromium.net:cronet:500.1.0")
 implementation("com.google.android.gms:play-services-cronet:18.1.1")
 ```
 

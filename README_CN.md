@@ -24,30 +24,32 @@ Google 提供了一个 `okhttp` 到 `Cronet` 的桥接实现 [cronet-transport-f
 关于 Cronet 的引用，你可以使用任何 Cronet 的实现库，只要它遵守 cronet-api 
 
 ## 引入本库
-```
-    // 引入本库
-    implementation("io.github.limuyang2:okcronet:2.0.1")
+```kotlin
+// 引入本库
+implementation("io.github.limuyang2:okcronet:2.0.1")
 ```
 
 ## 引入 Cronet 库
-### 中国大陆内
-#### 方式1
-[Google最新版本地址](https://maven.google.com/web/index.html?#org.chromium.net)
-```
-    // 示例，这是直接引入 Google 官方提供的 Cronet，并且包含本地 so 库的 lib
-    implementation("org.chromium.net:cronet-api:141.7340.3")
-    implementation("org.chromium.net:cronet-common:141.7340.3")
-    implementation("org.chromium.net:cronet-embedded:141.7340.3")
+请确保项目仓库已包含 `google()`。
+
+### 中国大陆内（内置 so）
+#### 方式1（Google Maven，推荐）
+[MvnRepository 最新版本](https://mvnrepository.com/artifact/org.chromium.net/cronet) · [Google Maven 索引](https://dl.google.com/dl/android/maven2/org/chromium/net/group-index.xml)
+```kotlin
+// Cronet 核心 API（含 Android 14+ 系统 HttpEngine 与降级实现，替代已废弃的 cronet-api / cronet-common）
+implementation("org.chromium.net:cronet:500.1.0")
+// 内置本地 so 实现（不依赖 Google Play 服务，替代已废弃的 cronet-embedded）
+implementation("org.chromium.net:cronet-bundled:500.1.0")
 ```
 #### 方式2
-Google 官方提供的包不是最新的，如你想使用与`chromium`同步的最新版本，可以访问官方的存储桶获得[google cloud](https://console.cloud.google.com/storage/browser/chromium-cronet/android;tab=objects?inv=1&invt=Abmz0w&prefix=&forceOnObjectsSortingFiltering=true)
+如需使用与 `chromium` 同步的最新构建产物，可前往官方存储桶获取：[Google Cloud Storage](https://console.cloud.google.com/storage/browser/chromium-cronet/android;tab=objects?inv=1&invt=Abmz0w&prefix=&forceOnObjectsSortingFiltering=true)
 
 ### 海外 Google Play
-```
-    // 如果你是直接使用 Google Play 的海外app，不需要考虑中国大陆的情况，可以直接使用 Google Play 提供的 so，不需要在APK中打包 so 文件
-    // 参考链接 https://developer.android.com/develop/connectivity/cronet/start#kts
-    //
-    implementation("com.google.android.gms:play-services-cronet:18.1.1")
+参考链接：[Android Developers](https://developer.android.com/develop/connectivity/cronet/start#kts)
+```kotlin
+// 面向 Google Play 的海外 App，复用 Google Play 提供的 Cronet，无需在 APK 中打包 so 文件
+implementation("org.chromium.net:cronet:500.1.0")
+implementation("com.google.android.gms:play-services-cronet:18.1.1")
 ```
 
 
