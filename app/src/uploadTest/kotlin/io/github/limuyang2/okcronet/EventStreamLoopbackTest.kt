@@ -17,7 +17,7 @@ import okcronet.Dispatcher
 import okcronet.HttpStatusException
 import okcronet.TimeoutPhase
 import okcronet.coroutines.awaitString
-import okcronet.coroutines.executeAsync
+import okcronet.coroutines.awaitResponse
 import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.Request
 import okcronet.http.RequestBody.Companion.toRequestBody
@@ -227,9 +227,8 @@ class EventStreamLoopbackTest {
         })
         assertEquals("ready", ready.get(4, TimeUnit.SECONDS))
         val other = client.newCall(request.newBuilder().tag("other").build())
-        runBlocking { withTimeout(3000) { other.executeAsync() } }.use {
-            assertEquals("ok", it.body!!.string())
-        }
+        val text = runBlocking { withTimeout(3000) { other.awaitResponse { it.body!!.string() } } }
+        assertEquals("ok", text)
         client.cancelAll("sse")
         assertEquals("Request canceled", failure.get(3, TimeUnit.SECONDS)?.message)
         finished.get(4, TimeUnit.SECONDS)

@@ -125,36 +125,36 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 ## Kotlin 协程
 
-从 2.1.0 起，`okcronet` 内置 `Call.executeAsync()`，并传递引入 `kotlinx-coroutines-core`。如果在 2.0.x 中使用了独立协程扩展，请将该依赖替换为上方的 `okcronet` 依赖，保留原有的导入语句。
+从 2.1.0 起，`okcronet` 内置 `Call.awaitResponse()`，并传递引入 `kotlinx-coroutines-core`。如果在 2.0.x 中使用了独立协程扩展，请将该依赖替换为上方的 `okcronet` 依赖；原 `Call.executeAsync()` 作为 `@Deprecated` 别名保留以便平滑过渡，新代码请改用 `awaitResponse()`。
 
 ```kotlin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okcronet.CronetClient
-import okcronet.coroutines.executeAsync
+import okcronet.coroutines.awaitResponse
 import okcronet.http.Request
 
 suspend fun fetch(client: CronetClient, request: Request): String? =
-    client.newCall(request).executeAsync().use { response ->
+    client.newCall(request).awaitResponse().use { response ->
         withContext(Dispatchers.IO) { response.body?.string() }
     }
 ```
 
-每个 Call 只能执行一次。`executeAsync()` 通过 `enqueue()` 发起请求，非 2xx 响应也会正常返回。等待期间取消协程会取消 Call 并关闭尚未交付的响应体，请求超时会抛出 `CronetTimeoutException`。返回后由调用方持有响应，请在 I/O 调度器上执行阻塞读取，并用 `use` 关闭响应。
+每个 Call 只能执行一次。`awaitResponse()` 通过 `enqueue()` 发起请求，非 2xx 响应也会正常返回。等待期间取消协程会取消 Call 并关闭尚未交付的响应体，请求超时会抛出 `CronetTimeoutException`。返回后由调用方持有响应，请在 I/O 调度器上执行阻塞读取，并用 `use` 关闭响应。
 
 ### 自动关闭响应与 HTTP 错误
 
-`call.executeAsync { response -> ... }` 和 `client.executeAsync(request) { ... }` 在 IO 调度器执行同步转换，所有 HTTP 状态都传给代码块。请在块内读完需要的内容。返回、异常和协程取消时库负责释放正文，取消也会中断阻塞读取。
+`call.awaitResponse { response -> ... }` 和 `client.awaitResponse(request) { ... }` 在 IO 调度器执行同步转换，所有 HTTP 状态都传给代码块。请在块内读完需要的内容。返回、异常和协程取消时库负责释放正文，取消也会中断阻塞读取。
 
 ```kotlin
 import okcronet.CronetClient
 import okcronet.HttpStatusException
+import okcronet.coroutines.awaitResponse
 import okcronet.coroutines.awaitString
-import okcronet.coroutines.executeAsync
 import okcronet.http.Request
 
 suspend fun readStatus(client: CronetClient, request: Request): Int =
-    client.executeAsync(request) { it.code }
+    client.awaitResponse(request) { it.code }
 
 suspend fun readText(client: CronetClient, request: Request): String {
     val input = request.newBuilder().errorBodyPreview(4096, 500).build()

@@ -6,7 +6,7 @@ import okcronet.CronetClient
 import okcronet.CronetTimeoutException
 import okcronet.Dispatcher
 import okcronet.TimeoutPhase
-import okcronet.coroutines.executeAsync
+import okcronet.coroutines.awaitResponse
 import okcronet.download.FakeRequest
 import okcronet.download.Info
 import okcronet.download.TestEngine
@@ -196,7 +196,7 @@ class EventSourceTest {
         try {
             assertTrue(reading.await(2, TimeUnit.SECONDS))
             val regular = client.newCall(request.newBuilder().tag("other").build())
-            runBlocking { regular.executeAsync() }.use { assertEquals("ok", it.body!!.string()) }
+            runBlocking { regular.awaitResponse() }.use { assertEquals("ok", it.body!!.string()) }
             assertThrows(TimeoutException::class.java) { result.get(300, TimeUnit.MILLISECONDS) }
             client.newBuilder().build().cancelAll("screen")
             assertEquals("Request canceled", result.get(2, TimeUnit.SECONDS)?.message)

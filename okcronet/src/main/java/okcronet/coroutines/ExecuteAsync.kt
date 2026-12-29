@@ -27,7 +27,7 @@ import kotlin.coroutines.resumeWithException
  * @throws CronetTimeoutException if the request times out while waiting.
  * @throws IOException if the call fails or is canceled externally.
  */
-suspend fun Call.executeAsync(): Response {
+suspend fun Call.awaitResponse(): Response {
     check(!isExecuted) { "Already Executed" }
     return suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation { cancel() }
@@ -51,14 +51,29 @@ suspend fun Call.executeAsync(): Response {
     }
 }
 
-/** Runs [block] on IO for any HTTP status. The response is valid only inside [block]. */
-suspend fun <T> Call.executeAsync(block: (Response) -> T): T =
-    useResponse(executeAsync()) { response ->
+@Deprecated(
+    message = "Use awaitResponse() instead",
+    replaceWith = ReplaceWith("awaitResponse()", "okcronet.coroutines.awaitResponse")
+)
+suspend fun Call.executeAsync(): Response = awaitResponse()
+
+/**
+ * Runs [block] on `Dispatchers.IO` for any HTTP status and closes the body on return, failure, or
+ * cancellation (interrupting blocking reads). Consume the body inside [block]; do not leak objects
+ * backed by the response body outside it.
+ */
+suspend fun <T> Call.awaitResponse(block: (Response) -> T): T =
+    useResponse(awaitResponse()) { response ->
         runInterruptible(Dispatchers.IO) { block(response) }
     }
 
-suspend fun <T> Call.Factory.executeAsync(request: Request, block: (Response) -> T): T =
-    newCall(request).executeAsync(block)
+/**
+ * Creates a new call for [request], runs [block] on `Dispatchers.IO` for any HTTP status, and
+ * closes the body on return, failure, or cancellation (interrupting blocking reads). Do not leak
+ * objects backed by the response body outside [block].
+ */
+suspend fun <T> Call.Factory.awaitResponse(request: Request, block: (Response) -> T): T =
+    newCall(request).awaitResponse(block)
 
 /** Read the entire successful body. Non-2xx statuses throw [okcronet.HttpStatusException]. */
 suspend fun Call.awaitString(): String = awaitBody(ResponseBody::string)
@@ -68,7 +83,7 @@ suspend fun Call.awaitBytes(): ByteArray = awaitBody(ResponseBody::bytes)
 suspend fun Call.awaitByteString(): ByteString = awaitBody(ResponseBody::byteString)
 
 private suspend fun <T> Call.awaitBody(read: (ResponseBody) -> T): T =
-    useResponse(executeAsync()) { response ->
+    useResponse(awaitResponse()) { response ->
         val body = successfulBody(response)
         runInterruptible(Dispatchers.IO) { read(body) }
     }

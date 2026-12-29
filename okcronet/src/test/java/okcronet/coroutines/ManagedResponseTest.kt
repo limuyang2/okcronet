@@ -42,7 +42,7 @@ class ManagedResponseTest {
         }).build()
         val caller = Thread.currentThread()
         val code = runBlocking {
-            client.executeAsync(request) {
+            client.awaitResponse(request) {
                 assertNotSame(caller, Thread.currentThread())
                 it.code
             }
@@ -51,7 +51,7 @@ class ManagedResponseTest {
         val failure = IllegalStateException("conversion")
         val conversion = client.newCall(request)
         val observed = assertThrows(IllegalStateException::class.java) {
-            runBlocking { conversion.executeAsync { throw failure } }
+            runBlocking { conversion.awaitResponse { throw failure } }
         }
         assertTrue(generateSequence<Throwable>(observed) { it.cause }.any { it === failure })
         assertEquals(listOf(1, 1), calls.map { it.cancels })
@@ -161,7 +161,7 @@ class ManagedResponseTest {
             }.also { network = it }
         }).setReadTimeoutMillis(0).build()
         val call = client.newCall(request)
-        val job = launch(Dispatchers.Default) { call.executeAsync { it.body!!.string() } }
+        val job = launch(Dispatchers.Default) { call.awaitResponse { it.body!!.string() } }
         assertTrue(started.await(2, TimeUnit.SECONDS))
         job.cancelAndJoin()
         assertTrue(call.isCanceled)

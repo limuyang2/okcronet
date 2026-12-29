@@ -57,7 +57,7 @@ internal fun <T : Any> Call.Factory.streamFlow(
         }
         val started = System.nanoTime()
         val call = newCall(streamRequest)
-        call.useResponse(call.executeAsync()) { response -> call.consume(response, started) { emit(it) } }
+        call.useResponse(call.awaitResponse()) { response -> call.consume(response, started) { emit(it) } }
     }
 }
 

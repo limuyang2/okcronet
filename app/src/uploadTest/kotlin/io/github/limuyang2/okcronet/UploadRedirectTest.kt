@@ -11,7 +11,7 @@ import okcronet.Call
 import okcronet.Callback
 import okcronet.CronetClient
 import okcronet.UploadProgress
-import okcronet.coroutines.executeAsync
+import okcronet.coroutines.awaitResponse
 import okcronet.http.Cookie
 import okcronet.http.CookieJar
 import okcronet.http.ForwardingRequestBody
@@ -119,7 +119,7 @@ class UploadRedirectTest {
                     }
                 }
                 try {
-                    call.awaitResponse().use {
+                    call.awaitResponseBlocking().use {
                         assertSame(request, it.request)
                         assertEquals(listOf(url, "$url/307", "$url/308", last), it.urlChain)
                         assertTrue(it.receivedByteCount > 0)
@@ -206,7 +206,7 @@ class UploadRedirectTest {
     }
 
     @Test
-    fun cancelExecuteAsyncStopsWrappedPipeAndReleasesDescriptor() = runBlocking {
+    fun cancelAwaitResponseStopsWrappedPipeAndReleasesDescriptor() = runBlocking {
         val (reader, writer) = ParcelFileDescriptor.createPipe()
         val fd = reader.fileDescriptor
         val started = CountDownLatch(1)
@@ -225,7 +225,7 @@ class UploadRedirectTest {
         val call = client.newBuilder().setWriteTimeoutMillis(0).build().newCall(request)
         writer.use {
             val job = launch(start = CoroutineStart.UNDISPATCHED) {
-                call.executeAsync().use { error("unexpected response") }
+                call.awaitResponse().use { error("unexpected response") }
             }
             try {
                 assertTrue(started.await(3, TimeUnit.SECONDS))
@@ -331,7 +331,7 @@ class UploadRedirectTest {
             }
         }
         try {
-            val response = if (async) call.awaitResponse() else call.execute()
+            val response = if (async) call.awaitResponseBlocking() else call.execute()
             response.use {
                 assertEquals(200, it.code)
                 it.body!!.bytes()
@@ -365,7 +365,7 @@ class UploadRedirectTest {
         return output.readByteArray()
     }
 
-    private fun Call.awaitResponse(): Response {
+    private fun Call.awaitResponseBlocking(): Response {
         val result = CompletableFuture<Response>()
         enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {

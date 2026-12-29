@@ -119,36 +119,36 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 ## Kotlin coroutines
 
-Starting with 2.1.0, `okcronet` includes `Call.executeAsync()` and brings in `kotlinx-coroutines-core` transitively. If you used the separate coroutine extension in 2.0.x, replace that dependency with the `okcronet` dependency above and keep the same import.
+Starting with 2.1.0, `okcronet` includes `Call.awaitResponse()` and brings in `kotlinx-coroutines-core` transitively. If you used the separate coroutine extension in 2.0.x, replace that dependency with the `okcronet` dependency above; `Call.executeAsync()` remains as a deprecated alias for smooth migration, and new code should use `awaitResponse()`.
 
 ```kotlin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okcronet.CronetClient
-import okcronet.coroutines.executeAsync
+import okcronet.coroutines.awaitResponse
 import okcronet.http.Request
 
 suspend fun fetch(client: CronetClient, request: Request): String? =
-    client.newCall(request).executeAsync().use { response ->
+    client.newCall(request).awaitResponse().use { response ->
         withContext(Dispatchers.IO) { response.body?.string() }
     }
 ```
 
-Each call executes once. `executeAsync()` uses `enqueue()` and returns HTTP error responses too. Canceling the coroutine while waiting cancels the call and closes any undelivered body. A request timeout propagates as `CronetTimeoutException`. After return, the caller owns the response. Keep blocking reads on an I/O dispatcher and close the response with `use`.
+Each call executes once. `awaitResponse()` uses `enqueue()` and returns HTTP error responses too. Canceling the coroutine while waiting cancels the call and closes any undelivered body. A request timeout propagates as `CronetTimeoutException`. After return, the caller owns the response. Keep blocking reads on an I/O dispatcher and close the response with `use`.
 
 ### Managed responses and HTTP errors
 
-`call.executeAsync { response -> ... }` and `client.executeAsync(request) { ... }` run a synchronous conversion on the IO dispatcher for any HTTP status. Consume the body inside the block. The library closes it on return, failure or cancellation. Canceling interrupts blocking reads.
+`call.awaitResponse { response -> ... }` and `client.awaitResponse(request) { ... }` run a synchronous conversion on the IO dispatcher for any HTTP status. Consume the body inside the block. The library closes it on return, failure or cancellation. Canceling interrupts blocking reads.
 
 ```kotlin
 import okcronet.CronetClient
 import okcronet.HttpStatusException
+import okcronet.coroutines.awaitResponse
 import okcronet.coroutines.awaitString
-import okcronet.coroutines.executeAsync
 import okcronet.http.Request
 
 suspend fun readStatus(client: CronetClient, request: Request): Int =
-    client.executeAsync(request) { it.code }
+    client.awaitResponse(request) { it.code }
 
 suspend fun readText(client: CronetClient, request: Request): String {
     val input = request.newBuilder().errorBodyPreview(4096, 500).build()
