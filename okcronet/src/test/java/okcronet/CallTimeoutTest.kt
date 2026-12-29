@@ -185,10 +185,16 @@ class CallTimeoutTest {
         assertFalse(call.isCanceled)
     }
 
-    private fun Call.failure(async: Boolean): IOException {
-        if (!async) return assertThrows(IOException::class.java) { execute().close() }
-        val result = CompletableFuture<IOException>()
-        enqueue(TestCallback(failure = { result.complete(it) }))
-        return result.get(2, TimeUnit.SECONDS)
-    }
+    private fun Call.failure(async: Boolean): IOException =
+        assertThrows(IOException::class.java) { executeOrEnqueue(async).close() }
+}
+
+internal fun Call.executeOrEnqueue(async: Boolean): Response {
+    if (!async) return execute()
+    val result = CompletableFuture<Result<Response>>()
+    enqueue(TestCallback(
+        failure = { result.complete(Result.failure(it)) },
+        success = { result.complete(Result.success(it)) }
+    ))
+    return result.get(3, TimeUnit.SECONDS).getOrThrow()
 }

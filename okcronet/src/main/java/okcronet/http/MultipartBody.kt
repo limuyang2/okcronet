@@ -48,8 +48,15 @@ class MultipartBody internal constructor(
     val parts: List<Part>
 ) : RequestBody() {
 
-    private val boundary: String
-        get() = boundaryByteString.utf8()
+    val boundary: String get() = boundaryByteString.utf8()
+    val size: Int get() = parts.size
+
+    fun part(index: Int): Part = parts[index]
+
+    init {
+        checkBoundary(boundary)
+        checkType(type)
+    }
 
     private val contentType: MediaType = "$type; boundary=$boundary".toMediaType()
 
@@ -130,17 +137,22 @@ class MultipartBody internal constructor(
         sink.write(CRLF)
     }
 
+    /** [boundary] must be 1 to 70 ASCII letters, digits or characters from `'+_.-`. */
     class Builder @JvmOverloads constructor(boundary: String = UUID.randomUUID().toString()) {
+        init {
+            checkBoundary(boundary)
+        }
+
         private val boundary: ByteString = boundary.encodeUtf8()
         private var type = MIXED
         private val parts = mutableListOf<Part>()
 
         /**
          * Set the MIME type. Expected values for `type` are [MIXED] (the default), [ALTERNATIVE],
-         * [DIGEST], [PARALLEL] and [FORM].
+         * [DIGEST], [PARALLEL] and [FORM]. The builder supplies the boundary parameter.
          */
         fun setType(type: MediaType) = apply {
-            require(type.type == "multipart") { "multipart != $type" }
+            checkType(type)
             this.type = type
         }
 
@@ -214,6 +226,17 @@ class MultipartBody internal constructor(
     }
 
     companion object {
+        private val BOUNDARY = Regex("[A-Za-z0-9'+_.-]{1,70}")
+
+        private fun checkBoundary(boundary: String) {
+            require(BOUNDARY.matches(boundary)) { "Invalid multipart boundary" }
+        }
+
+        private fun checkType(type: MediaType) {
+            require(type.type == "multipart") { "multipart != $type" }
+            require(type.parameter("boundary") == null) { "Unexpected boundary in $type" }
+        }
+
         /**
          * The "mixed" subtype of "multipart" is intended for use when the body parts are independent
          * and need to be bundled in a particular order. Any "multipart" subtypes that an implementation

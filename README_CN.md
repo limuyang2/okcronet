@@ -86,6 +86,19 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
 
 `setCallTimeoutMillis()` 默认值为 `0L`，即不限总时长。总超时与 `call.timeout()` 设置的截止时间取较早者，覆盖排队、Cookie、重定向、上传和下载，直到正文读到 EOF 或关闭，暂停期间仍计时。`onResponse` 交付响应后，超时会在读取正文时抛出 `CronetTimeoutException`。
 
+`CronetClient.newBuilder()` 复制配置、拦截器列表和请求注解。派生客户端共享引擎，默认也共享调度器的并发限制和 `cancelAll()` 取消范围。需要独立调度时可调用 `setDispatcher()` 或 `setCallbackExecutorService()`，显式指定的调度器优先。
+
+在拦截器中，对 `withReadTimeout()` 或 `withWriteTimeout()` 返回的新链调用 `proceed()`，超时设置仅作用于本次调用及其重定向。传入 0 可关闭对应的空闲超时，Call 总截止时间仍然生效。
+
+```kotlin
+val client = CronetClient.Builder(cronetEngine).build()
+val transferClient = client.newBuilder().addInterceptor { chain ->
+    chain.withReadTimeout(15, TimeUnit.SECONDS)
+        .withWriteTimeout(30, TimeUnit.SECONDS)
+        .proceed(chain.request())
+}.build()
+```
+
 ## GET
 ```kotlin
     // 创建 CronetClient
@@ -103,6 +116,8 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
     }
 
 ```
+
+`response.header(name, defaultValue)` 返回最后一个匹配值，缺失时返回默认值（省略时为 `null`）。`response.headers(name)` 按顺序返回全部匹配值。两者都忽略名称大小写，并复用缓存的 `response.headers`。
 
 ## POST
 ```kotlin
@@ -123,6 +138,8 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
         println(response.body?.string())
     }
 ```
+
+`FormBody` 的 `name(index)` 和 `value(index)` 按 UTF-8 解码百分号转义，并将 `+` 视为空格。`FormBody.Builder(charset)` 的字符集只用于编码。需要原始编码内容时使用 `encodedName(index)` 和 `encodedValue(index)`。
 
 ## 下载进度与短暂停
 

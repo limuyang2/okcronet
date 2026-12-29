@@ -36,7 +36,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class RealCall(
-    private val client: CronetClient,
+    internal val client: CronetClient,
     private val request: Request
 ) : Call {
     private enum class State { ACTIVE, USER, TIMEOUT, FINISHED }

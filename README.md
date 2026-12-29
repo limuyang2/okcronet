@@ -79,6 +79,19 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
 
 `setCallTimeoutMillis()` defaults to `0L` (unlimited). The earlier of this limit and a deadline set on `call.timeout()` covers queueing, cookies, redirects, upload and download through body EOF or close, including pauses. After `onResponse`, a timeout raises `CronetTimeoutException` during body reads.
 
+`CronetClient.newBuilder()` copies the settings, interceptors and request annotations. Derived clients share the engine and, by default, the dispatcher, including its concurrency limits and `cancelAll()`. Use `setDispatcher()` or `setCallbackExecutorService()` for separate scheduling. An explicit dispatcher takes precedence.
+
+In an interceptor, pass the request to the chain returned by `withReadTimeout()` or `withWriteTimeout()`. The override applies to that `proceed()` and its redirects. Zero disables the corresponding idle timeout. The call deadline still applies.
+
+```kotlin
+val client = CronetClient.Builder(cronetEngine).build()
+val transferClient = client.newBuilder().addInterceptor { chain ->
+    chain.withReadTimeout(15, TimeUnit.SECONDS)
+        .withWriteTimeout(30, TimeUnit.SECONDS)
+        .proceed(chain.request())
+}.build()
+```
+
 ## GET
 ```kotlin
     // Create CronetClient
@@ -96,6 +109,8 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
     }
 
 ```
+
+`response.header(name, defaultValue)` returns the last matching value or the default (`null` if omitted). `response.headers(name)` returns all matching values in order. Both lookups ignore case and use the cached `response.headers`.
 
 ## POST
 ```kotlin
@@ -116,6 +131,8 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
         println(response.body?.string())
     }
 ```
+
+For `FormBody`, `name(index)` and `value(index)` decode percent escapes as UTF-8 and treat `+` as a space. The charset in `FormBody.Builder(charset)` controls encoding only. Use `encodedName(index)` and `encodedValue(index)` for the wire representation.
 
 ## Download progress and short pauses
 

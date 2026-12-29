@@ -24,6 +24,7 @@
 package okcronet.http
 
 import okcronet.http.HttpUrl.Companion.canonicalize
+import okcronet.http.HttpUrl.Companion.percentDecode
 import okcronet.http.MediaType.Companion.toMediaType
 import okio.Buffer
 import okio.BufferedSink
@@ -57,11 +58,11 @@ class FormBody internal constructor(
 
     fun encodedName(index: Int) = encodedNames[index]
 
-    fun name(index: Int) = encodedName(index)
+    fun name(index: Int) = encodedName(index).percentDecode(plusIsSpace = true)
 
     fun encodedValue(index: Int) = encodedValues[index]
 
-    fun value(index: Int) = encodedValue(index)
+    fun value(index: Int) = encodedValue(index).percentDecode(plusIsSpace = true)
 
     override fun contentType(): MediaType = CONTENT_TYPE
 
@@ -71,6 +72,10 @@ class FormBody internal constructor(
         sink.write(encodedBytes)
     }
 
+    /**
+     * [charset] controls encoding only. [name] and [value] always decode as UTF-8.
+     * Use [encodedName] and [encodedValue] for the original encoded strings.
+     */
     class Builder @JvmOverloads constructor(private val charset: Charset? = null) {
         private val names = mutableListOf<String>()
         private val values = mutableListOf<String>()

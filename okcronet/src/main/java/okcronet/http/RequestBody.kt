@@ -49,6 +49,9 @@ abstract class RequestBody {
 
         val EMPTY_REQUEST_BODY = ByteArray(0).toRequestBody()
 
+        @JvmField
+        val EMPTY: RequestBody = EMPTY_REQUEST_BODY
+
         fun File.toRequestBody(contentType: MediaType? = null): RequestBody {
             return FileRequestBody(this, contentType)
         }

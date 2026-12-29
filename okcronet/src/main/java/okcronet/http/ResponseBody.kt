@@ -39,7 +39,6 @@ import java.nio.charset.Charset
 abstract class ResponseBody: Closeable {
     internal var control: DownloadControl? = null
 
-    /** 多次调用 [charStream] 必须返回同一个实例。 */
     private var reader: Reader? = null
 
     abstract fun contentType(): MediaType?
@@ -105,7 +104,7 @@ abstract class ResponseBody: Closeable {
     /**
      * 以字符流的形式返回响应。
      *
-     * Returns the response as a character stream.
+     * Returns the same character stream on each call, except [EMPTY] returns a fresh reader.
      *
      * If the response starts with a
      * [Byte Order Mark (BOM)](https://en.wikipedia.org/wiki/Byte_order_mark), it is consumed and
@@ -117,7 +116,7 @@ abstract class ResponseBody: Closeable {
      * Otherwise the response bytes are decoded as UTF-8.
      */
     fun charStream(): Reader = reader ?: BomAwareReader(source(), charset()).also {
-        reader = it
+        if (this !== EMPTY) reader = it
     }
 
     /**
@@ -175,6 +174,15 @@ abstract class ResponseBody: Closeable {
     }
 
     companion object {
+        /** A reusable empty body with independent sources and readers. */
+        @JvmField
+        val EMPTY: ResponseBody = object : ResponseBody() {
+            override fun contentType(): MediaType? = null
+            override fun contentLength(): Long = 0L
+            override fun source(): BufferedSource = Buffer()
+            override fun close() = Unit
+        }
+
         /**
          * Returns a new response body that transmits this string. If [contentType] is non-null and
          * lacks a charset, this will use UTF-8.

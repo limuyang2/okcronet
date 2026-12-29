@@ -300,7 +300,7 @@ class Headers private constructor(
          * Add a field with the specified value without any validation. Only appropriate for headers
          * from the remote peer or cache.
          */
-        private fun addLenient(name: String, value: String) = apply {
+        internal fun addLenient(name: String, value: String) = apply {
             namesAndValues.add(name)
             namesAndValues.add(value.trim())
         }
@@ -342,6 +342,9 @@ class Headers private constructor(
     }
 
     companion object {
+        @JvmField
+        val EMPTY: Headers = Headers(emptyArray())
+
         private fun get(namesAndValues: Array<String>, name: String): String? {
             for (i in namesAndValues.size - 2 downTo 0 step 2) {
                 if (name.equals(namesAndValues[i], ignoreCase = true)) {

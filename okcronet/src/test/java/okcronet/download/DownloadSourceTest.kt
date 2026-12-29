@@ -391,7 +391,7 @@ private class HeldRequest(callback: SourceCallback) : FakeRequest(callback, byte
     }
 }
 
-internal class Info(
+internal open class Info(
     private val headers: Map<String, List<String>> = emptyMap(),
     private val status: Int = 200,
     private val address: String = "https://example.com/data",

@@ -29,6 +29,7 @@ import okcronet.http.CookieJar
 import okcronet.http.Request
 import org.chromium.net.CronetEngine
 import org.chromium.net.RequestFinishedInfo
+import java.util.Collections
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 
@@ -60,6 +61,9 @@ class CronetClient private constructor(
 
     override fun newCall(request: Request): Call = RealCall(this, request)
 
+    /** Copies the configuration, sharing the engine and, by default, the dispatcher and cancelAll(). */
+    fun newBuilder(): Builder = Builder(this)
+
     /** Cancels queued calls, running calls and open downloads on the shared dispatcher. */
     fun cancelAll() {
         dispatcher.cancelAll()
@@ -71,6 +75,7 @@ class CronetClient private constructor(
 
         private var callTimeoutMillis: Long = 0L
         private var dispatcher: Dispatcher? = null
+        private var inheritedDispatcher: Dispatcher? = null
         private var callbackExecutorService: ExecutorService? = null
         private var cookieJar: CookieJar? = null
         private var isFollowRedirect: Boolean = true
@@ -80,6 +85,19 @@ class CronetClient private constructor(
         private var requestFinishedInfoListener: RequestFinishedInfo.Listener? = null
         private var networkHandle: Long? = null
         private var annotationList: MutableList<Any>? = null
+
+        internal constructor(client: CronetClient) : this(client.cronetEngine) {
+            readTimeoutMillis = client.readTimeoutMillis
+            writeTimeoutMillis = client.writeTimeoutMillis
+            callTimeoutMillis = client.callTimeoutMillis
+            inheritedDispatcher = client.dispatcher
+            cookieJar = client.cookieJar
+            isFollowRedirect = client.isFollowRedirect
+            interceptors.addAll(client.interceptors)
+            requestFinishedInfoListener = client.requestFinishedInfoListener
+            networkHandle = client.networkHandle
+            annotationList = client.annotationList?.let { ArrayList(it) }
+        }
 
         /** Limits cookie loading, response header waits and idle reads. Zero disables the limit. */
         fun setReadTimeoutMillis(readTimeoutMillis: Long): Builder {
@@ -115,7 +133,7 @@ class CronetClient private constructor(
             this.dispatcher = dispatcher
         }
 
-        /** Supplies the default dispatcher's executor. An explicit [setDispatcher] takes precedence. */
+        /** Creates a dispatcher with this executor in place of any inherited dispatcher. [setDispatcher] wins. */
         fun setCallbackExecutorService(callbackExecutorService: ExecutorService): Builder {
             this.callbackExecutorService = callbackExecutorService
             return this
@@ -133,13 +151,8 @@ class CronetClient private constructor(
             return this
         }
 
-        /**
-         * Set cookie
-         *
-         * @param cookieJar
-         * @return
-         */
-        fun setCookieJar(cookieJar: CookieJar): Builder {
+        /** Sets the cookie jar, or clears it with null. */
+        fun setCookieJar(cookieJar: CookieJar?): Builder {
             this.cookieJar = cookieJar
             return this
         }
@@ -156,6 +169,9 @@ class CronetClient private constructor(
             interceptors += interceptor
             return this
         }
+
+        /** Edits this builder's interceptor order. Each [build] takes an independent snapshot. */
+        fun interceptors(): MutableList<Interceptor> = interceptors
 
         /**
          * Sets a listener that gets invoked after [org.chromium.net.UrlRequest.Callback.onCanceled],
@@ -221,6 +237,10 @@ class CronetClient private constructor(
             return this
         }
 
+        /** Clears all annotations, including those copied from the parent client. */
+        fun clearRequestAnnotations(): Builder = apply {
+            annotationList = null
+        }
 
         fun build(): CronetClient {
             return CronetClient(
@@ -230,11 +250,14 @@ class CronetClient private constructor(
                 callTimeoutMillis,
                 cookieJar,
                 isFollowRedirect,
-                interceptors,
+                Collections.unmodifiableList(ArrayList(interceptors)).requireNoNulls(),
                 requestFinishedInfoListener,
                 networkHandle,
-                annotationList,
-                dispatcher ?: callbackExecutorService?.let(::Dispatcher) ?: Dispatcher()
+                annotationList?.let { Collections.unmodifiableList(ArrayList(it)) },
+                dispatcher
+                    ?: callbackExecutorService?.let(::Dispatcher)
+                    ?: inheritedDispatcher
+                    ?: Dispatcher()
             )
         }
 

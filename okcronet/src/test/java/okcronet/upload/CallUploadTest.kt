@@ -5,12 +5,15 @@ import okcronet.CronetTimeoutException
 import okcronet.download.FakeRequest
 import okcronet.download.Info
 import okcronet.download.TestEngine
+import okcronet.executeOrEnqueue
+import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody
 import okcronet.http.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.chromium.net.UploadDataSink
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -112,6 +115,111 @@ class CallUploadTest {
         val call = client.newCall(builder.post("hello".toRequestBody()).build())
         assertThrows(CronetTimeoutException::class.java) { call.execute() }
     }
+
+    @Test
+    fun writeOverrideCoversWaitingForTheFirstReadAndForAReadAfterNativeRewind() {
+        for (rewind in listOf(false, true)) {
+            val engine = TestEngine { callback ->
+                val provider = checkNotNull(upload)
+                object : FakeRequest(callback, byteArrayOf()) {
+                    override fun start() {
+                        if (rewind) {
+                            val sink = Sink()
+                            provider.read(sink, ByteBuffer.allocate(1))
+                            assertNull(sink.error)
+                            provider.rewind(sink)
+                        }
+                    }
+                }
+            }
+            val client = withWriteOverride(engine)
+            val limited = client.newBuilder().setCallTimeoutMillis(50).build()
+            for (async in listOf(false, true)) {
+                val request = builder.post("a".toRequestBody()).build()
+                val call = client.newCall(request)
+                assertThrows(CronetTimeoutException::class.java) { call.executeOrEnqueue(async) }
+                assertFalse(call.isCanceled)
+                val shortCall = limited.newCall(request)
+                assertThrows(CronetTimeoutException::class.java) { shortCall.executeOrEnqueue(async) }
+                assertTrue(shortCall.isCanceled)
+            }
+        }
+    }
+
+    @Test
+    fun writeOverrideReachesPipeAndMultipartReadersInsideStart() {
+        val body = object : RequestBody() {
+            override fun contentType() = null
+            override fun length() = -1L
+            override fun writeTo(sink: BufferedSink) {
+                CountDownLatch(1).await(2, TimeUnit.SECONDS)
+            }
+        }
+        val multipart = MultipartBody.Builder().addPart(MultipartBody.Part.create(body)).build()
+        for (uploadBody in listOf(body, multipart)) {
+            val client = withWriteOverride(TestEngine { callback ->
+                val provider = checkNotNull(upload)
+                object : FakeRequest(callback, byteArrayOf()) {
+                    override fun start() {
+                        val sink = Sink()
+                        if (uploadBody === multipart) provider.read(sink, ByteBuffer.allocate(1024))
+                        provider.read(sink, ByteBuffer.allocate(1))
+                        assertTrue(sink.error is CronetTimeoutException)
+                    }
+                }
+            })
+            for (async in listOf(false, true)) {
+                val call = client.newCall(builder.post(uploadBody).build())
+                val error = assertThrows(CronetTimeoutException::class.java) { call.executeOrEnqueue(async) }
+                assertEquals("Upload timed out", error.message)
+                assertFalse(call.isCanceled)
+            }
+        }
+    }
+
+    @Test
+    fun managed307RewindUsesWriteOverrideWhileReaderIsStillMakingProgress() {
+        for (async in listOf(false, true)) {
+            val writing = CountDownLatch(1)
+            val stopped = CountDownLatch(1)
+            val body = object : RequestBody() {
+                override fun contentType() = null
+                override fun length() = 1024L
+                override fun writeTo(sink: BufferedSink) {
+                    try {
+                        // Keep the pipe active while a single buffered read holds the upload lease.
+                        repeat(1024) {
+                            sink.writeByte(1).flush()
+                            writing.countDown()
+                            Thread.sleep(10)
+                        }
+                    } finally {
+                        stopped.countDown()
+                    }
+                }
+            }
+            val client = withWriteOverride(TestEngine { callback ->
+                val provider = checkNotNull(upload)
+                object : FakeRequest(callback, byteArrayOf(), Info(status = 307)) {
+                    override fun start() {
+                        CompletableFuture.runAsync { provider.read(Sink(), ByteBuffer.allocate(1)) }
+                        assertTrue(writing.await(1, TimeUnit.SECONDS))
+                        callback.onRedirectReceived(this, info, "/next")
+                    }
+                }
+            })
+            val call = client.newCall(builder.post(body).build())
+            val error = assertThrows(CronetTimeoutException::class.java) { call.executeOrEnqueue(async) }
+            assertEquals("Upload rewind timed out", error.message)
+            assertFalse(call.isCanceled)
+            assertTrue(stopped.await(1, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun withWriteOverride(engine: TestEngine) = CronetClient.Builder(engine)
+        .setReadTimeoutMillis(0).setWriteTimeoutMillis(0).setCallTimeoutMillis(1500)
+        .addInterceptor { it.withWriteTimeout(120, TimeUnit.MILLISECONDS).proceed(it.request()) }
+        .build()
 
     @Test
     fun rewindWaitsForInFlightReadAndRetiredProviderCannotAdvanceTheReader() {

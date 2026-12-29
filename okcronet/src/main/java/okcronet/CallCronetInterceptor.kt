@@ -98,6 +98,9 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val call = chain.call()
         call.checkCanceled()
+        val realChain = chain as? RealInterceptorChain
+        val readTimeoutMillis = realChain?.readTimeoutMillis() ?: client.readTimeoutMillis
+        val writeTimeoutMillis = realChain?.writeTimeoutMillis() ?: client.writeTimeoutMillis
         val original = chain.request()
         val upload = original.body?.let { body ->
             val length = original.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -107,13 +110,13 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 progress = config?.let { UploadProgressDispatcher(call, it) }
             }
             (call as? RealCall)?.claimUpload()
-            CallUpload(UploadReaderFactory.open(body, client.writeTimeoutMillis, length)).also {
+            CallUpload(UploadReaderFactory.open(body, writeTimeoutMillis, length)).also {
                 it.onClosed = { activeUpload.compareAndSet(it, null) }
             }
         }
         activeUpload.set(upload)
         return try {
-            execute(call, original, upload)
+            execute(call, original, upload, readTimeoutMillis, writeTimeoutMillis)
         } catch (failure: Throwable) {
             if (call.isCanceled) {
                 upload?.cancel()
@@ -124,19 +127,25 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         }
     }
 
-    private fun execute(call: Call, original: Request, upload: CallUpload?): Response {
+    private fun execute(
+        call: Call,
+        original: Request,
+        upload: CallUpload?,
+        readTimeoutMillis: Long,
+        writeTimeoutMillis: Long
+    ): Response {
         val managed = client.isFollowRedirect && (jar != null || original.header("Cookie") != null ||
             original.header("Authorization") != null || original.header("Proxy-Authorization") != null)
         var request = original
         val redirects = mutableListOf<String>()
         var received = 0L
         while (true) {
-            val headers = requestHeaders(call, request)
-            val callback = ResponseCallback(original, client.readTimeoutMillis, jar, client.isFollowRedirect)
+            val headers = requestHeaders(call, request, readTimeoutMillis)
+            val callback = ResponseCallback(original, readTimeoutMillis, jar, client.isFollowRedirect)
             callback.managedRedirects = managed
             callback.requestMethod = request.method
             val provider = if (request.body != null) upload?.provider() else null
-            val response = executeHop(call, request, headers, callback, provider)
+            val response = executeHop(call, request, headers, callback, provider, writeTimeoutMillis)
             val location = callback.redirectLocation
             if (location == null) {
                 upload?.transferToFinalHop()
@@ -155,15 +164,15 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 if (request.body == null) {
                     upload.close()
                 } else {
-                    upload.rewind(client.writeTimeoutMillis, call.deadlineNanos)
+                    upload.rewind(writeTimeoutMillis, call.deadlineNanos)
                 }
             }
         }
     }
 
-    private fun requestHeaders(call: Call, request: Request): Headers {
+    private fun requestHeaders(call: Call, request: Request, readTimeoutMillis: Long): Headers {
         val store = jar ?: return request.headers
-        return await(call, cookieReads) {
+        return await(call, cookieReads, readTimeoutMillis) {
             val loaded = store.load(request.url)
             val now = System.currentTimeMillis()
             val cookies = loaded.filter {
@@ -175,13 +184,13 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         }
     }
 
-    private fun <T> await(call: Call, executor: Executor, block: () -> T): T {
+    private fun <T> await(call: Call, executor: Executor, readTimeoutMillis: Long, block: () -> T): T {
         val task = FutureTask(block)
         pendingTask.set(task)
         try {
             call.checkCanceled()
             executor.execute(task)
-            return task.get(remainingNanos(client.readTimeoutMillis, call.deadlineNanos), TimeUnit.NANOSECONDS)
+            return task.get(remainingNanos(readTimeoutMillis, call.deadlineNanos), TimeUnit.NANOSECONDS)
         } catch (_: TimeoutException) {
             throw CronetTimeoutException("Cookie load timed out")
         } catch (e: InterruptedException) {
@@ -205,7 +214,8 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         request: Request,
         headers: Headers,
         callback: ResponseCallback,
-        upload: ReaderUploadDataProvider?
+        upload: ReaderUploadDataProvider?,
+        writeTimeoutMillis: Long
     ): Response {
         callback.deadlineNanos = call.deadlineNanos
         callback.call = call as? RealCall
@@ -224,7 +234,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             call.checkCanceled()
             val urlRequestBuilder = newRequestBuilder(request, callback, headers)
             if (upload != null) {
-                upload.onProgress = callback.waitForUpload(client.writeTimeoutMillis)
+                upload.onProgress = callback.waitForUpload(writeTimeoutMillis)
                 upload.onTimeout = callback::abort
                 progress?.let(upload::observe)
                 urlRequestBuilder.setUploadDataProvider(upload, upload.executor)

@@ -70,17 +70,28 @@ class Response internal constructor(
     val message: String
         get() = urlResponseInfo.httpStatusText
 
-    /** Returns the raw response headers.  */
-    val headers: Headers
-        get() {
-            val headers = Headers.Builder()
-            this.urlResponseInfo.allHeaders.forEach { map ->
-                map.value.forEach {
-                    headers.add(map.key, it)
-                }
+    /** Cached response headers in wire order when supplied by Cronet. */
+    val headers: Headers by lazy {
+        val entries = urlResponseInfo.allHeadersAsList
+        val builder = Headers.Builder()
+        if (entries.isNotEmpty()) {
+            for ((name, value) in entries) builder.addLenient(name, value)
+        } else {
+            val grouped = urlResponseInfo.allHeaders
+            if (grouped.isEmpty()) return@lazy Headers.EMPTY
+            for ((name, values) in grouped) {
+                for (value in values) builder.addLenient(name, value)
             }
-            return headers.build()
         }
+        builder.build()
+    }
+
+    /** Returns the last value for [name], or [defaultValue] if absent. */
+    @JvmOverloads
+    fun header(name: String, defaultValue: String? = null): String? = headers[name] ?: defaultValue
+
+    /** Returns all values for [name] in response order. */
+    fun headers(name: String): List<String> = headers.values(name)
 
     /**
      * Returns {@code true} if the response came from the cache, including requests that were
