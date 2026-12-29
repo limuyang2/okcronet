@@ -276,7 +276,7 @@ val request = Request.Builder()
 | 测试组 | 关键输入与断言 |
 | --- | --- |
 | [UploadReaderFactoryTest](../okcronet/src/test/java/okcronet/upload/UploadReaderFactoryTest.kt) | 显式一次性与默认语义分别覆盖 0、1、1 MiB、1 MiB + 1、未知长度。验证包装转换、长度校验、写入异常和跨 64 KiB 的部分回放 |
-| [ExecuteAsyncTest](../okcronet-coroutines/src/test/java/okcronet/coroutines/ExecuteAsyncTest.kt) | 独立模块通过 `enqueue()` 等待响应，覆盖预取消、排队取消、超时、迟到回调和恢复调度前取消。未交付的响应体由取消回调关闭，返回后由调用方关闭 |
+| [ExecuteAsyncTest](../okcronet/src/test/java/okcronet/coroutines/ExecuteAsyncTest.kt) | `Call.executeAsync()` 通过 `enqueue()` 等待响应，覆盖预取消、排队取消、超时、迟到回调和恢复调度前取消。未交付的响应体由取消回调关闭，返回后由调用方关闭 |
 | [UploadDataProviderTest](../app/src/test/java/io/github/limuyang2/okcronet/UploadDataProviderTest.kt) | 长度 0、1、8191、8192、8193、64 KiB ± 1、1 MiB ± 1、跨 2 GiB 的模拟累计。检查非零 position、受限 limit、切片、中文、不同字符集、输入稳定、短读与 EOF |
 | 文件与重传 | 在首读前、部分读取后、完整读取后、连续两次 rewind 验证。分别覆盖文件缺失、截断、增长、A 原子替换成等长 B。保留通道应读 A，已释放通道应拒绝身份变化 |
 | Multipart 与 Replay | 固定 boundary 的独立报文样本、嵌套、空 Part、头部转义、混合来源、未知总长度。先在缓存内回退，再跨阈值回退，再读完整体。验证 `writeTo()` 次数、回放偏移和临时文件清理 |
@@ -288,11 +288,11 @@ val request = Request.Builder()
 **兼容性与执行命令**
 
 ```bash
-./gradlew :okcronet:assembleDebug :okcronet:assembleRelease :okcronet-coroutines:assembleDebug :okcronet-coroutines:assembleRelease :app:assembleDebug
+./gradlew :okcronet:assembleDebug :okcronet:assembleRelease :app:assembleDebug
 ./gradlew :app:testDebugUnitTest --tests '*Upload*Test' --rerun
-./gradlew :app:testDebugUnitTest --rerun :okcronet:testDebugUnitTest --rerun :okcronet-coroutines:testDebugUnitTest --rerun
+./gradlew :app:testDebugUnitTest --rerun :okcronet:testDebugUnitTest --rerun
 ./gradlew :app:connectedDebugAndroidTest -PuploadLoopbackTests=true --rerun
-./gradlew :okcronet:lintDebug :okcronet-coroutines:lintDebug :app:lintDebug
+./gradlew :okcronet:lintDebug :app:lintDebug
 ```
 
 - 使用 JDK 21，库编译 SDK 34、示例 37，库最低 API 21、示例最低 API 24。核对 API 21 至 23 时使用兼容宿主或相应静态检查，单独列出覆盖情况。

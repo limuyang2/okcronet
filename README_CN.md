@@ -26,7 +26,7 @@ Google 提供了一个 `okhttp` 到 `Cronet` 的桥接实现 [cronet-transport-f
 ## 引入本库
 ```kotlin
 // 引入本库
-implementation("io.github.limuyang2:okcronet:2.0.1")
+implementation("io.github.limuyang2:okcronet:2.1.0")
 ```
 
 ## 引入 Cronet 库
@@ -123,11 +123,7 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 ## Kotlin 协程
 
-可选的协程模块会传递引入核心库和 kotlinx-coroutines-core。应用仍需按上文提供 Cronet 实现。
-
-```kotlin
-implementation("io.github.limuyang2:okcronet-coroutines:2.0.1")
-```
+从 2.1.0 起，`okcronet` 内置 `Call.executeAsync()`，并传递引入 `kotlinx-coroutines-core`。如果在 2.0.x 中使用了独立协程扩展，请将该依赖替换为上方的 `okcronet` 依赖，保留原有的导入语句。
 
 ```kotlin
 import kotlinx.coroutines.Dispatchers

@@ -41,17 +41,19 @@ android {
 }
 
 dependencies {
+    api(libs.kotlinx.coroutines.core)
     implementation(libs.annotation)
     implementation(libs.squareup.okio)
 
     compileOnly(libs.cronet.api)
     testImplementation(libs.cronet.api)
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 //---------- maven upload info -----------------------------------
 
-val versionName = "2.0.1"
+val versionName = "2.1.0"
 
 var signingKeyId = ""//签名的密钥后8位
 var signingPassword = ""//签名设置的密码
