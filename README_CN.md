@@ -140,6 +140,71 @@ suspend fun fetch(client: CronetClient, request: Request): String? =
 
 每个 Call 只能执行一次。`executeAsync()` 通过 `enqueue()` 发起请求，非 2xx 响应也会正常返回。等待期间取消协程会取消 Call 并关闭尚未交付的响应体，请求超时会抛出 `CronetTimeoutException`。返回后由调用方持有响应，请在 I/O 调度器上执行阻塞读取，并用 `use` 关闭响应。
 
+## SSE 事件流
+
+从 2.1.0 起，核心库提供 GET 订阅和 POST 流式响应。传入构建好的 Request，保留方法、请求体和自定义标头，自动禁用缓存并在缺失时设置 `Accept: text/event-stream`。
+
+```kotlin
+import kotlinx.coroutines.flow.takeWhile
+import okcronet.CronetClient
+import okcronet.http.Request
+import okcronet.sse.EventSourceOptions
+import okcronet.sse.eventSourceFlow
+
+suspend fun subscribe(client: CronetClient, url: String) {
+    val request = Request.Builder().url(url).tag("feed").build()
+    val options = EventSourceOptions.Builder()
+        .idleTimeoutMillis(60_000)
+        .maxEventBytes(1024 * 1024)
+        .build()
+
+    client.eventSourceFlow(request, options)
+        .takeWhile { it.data != "[DONE]" }
+        .collect { event -> println(event.data) }
+}
+```
+
+每次收集创建一个 Call，取消收集或提前结束会释放连接。响应须为 HTTP 200 和 `text/event-stream`，204 正常结束。每个事件包含 `id`、`type`、`data` 和最近的有效 `retryMillis` 提示。每次订阅只发起一次请求。业务可以通过 `Last-Event-ID` 手动续订，也可以自行判断示例中的结束标记。
+
+等待响应头沿用 Client 的读取超时，事件正文空闲超时默认 0，Call 总超时始终有效。单行和单个事件拼接后的 data 默认各限制 1 MiB。日志拦截器应跳过事件流的正文预读。
+
+```java
+import okcronet.sse.EventSource;
+import okcronet.sse.EventSourceListener;
+import okcronet.sse.EventSources;
+import okcronet.http.Response;
+
+// 在持有 CronetClient 和 Request 的方法中调用
+EventSource stream = EventSources.createFactory(client).newEventSource(
+    request, new EventSourceListener() {
+        @Override public void onEvent(EventSource stream, String id, String type, String data) {
+            System.out.println(data);
+        }
+
+        @Override public void onFailure(EventSource stream, Throwable error, Response response) {
+            if (error != null) error.printStackTrace();
+        }
+    });
+```
+
+回调在后台串行执行。成功建立事件流后回调 `onOpen`，正常结束回调 `onClosed`，失败或主动调用 `stream.cancel()` 回调 `onFailure`。回调中的 Response 提供元数据和空正文。
+
+## 按行或字节块读取
+
+```kotlin
+import okcronet.coroutines.byteFlow
+import okcronet.coroutines.lineFlow
+
+client.lineFlow(request).collect { line -> println(line) }
+client.byteFlow(request, chunkSize = 8192).collect { chunk -> println(chunk.size) }
+```
+
+以上示例各自发起请求。两者均要求 HTTP 2xx，沿用 Client 超时，按消费速度读取。行流使用 UTF-8，默认每行最多 1 MiB，保留末尾无换行符的一行。字节流每次交付独立的 ByteArray。一次性请求体的 Flow 只能收集一次。
+
+`client.cancelAll("feed")` 按普通 Tag 的值取消请求，传入 Class 对象也按值匹配。通过 `.tag<MyTag>(value)` 添加类型 Tag 后，使用 `client.cancelAll<MyTag>()`、`client.cancelAllByType(MyTag::class)` 或 Java 的 `client.cancelAllByType(MyTag.class)` 按键取消。范围包括共享 Dispatcher 的排队请求、运行请求和已返回但仍在读取的正文。
+
+事件流、行流和字节流共用 64 个阻塞读取名额。名额用满时，后续读取会排队，仍可通过取消或 Call 总超时退出。正文空闲超时从实际等待读取时开始计时。
+
 ## POST
 ```kotlin
     // 创建 CronetClient

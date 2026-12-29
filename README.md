@@ -134,6 +134,71 @@ suspend fun fetch(client: CronetClient, request: Request): String? =
 
 Each call executes once. `executeAsync()` uses `enqueue()` and returns HTTP error responses too. Canceling the coroutine while waiting cancels the call and closes any undelivered body. A request timeout propagates as `CronetTimeoutException`. After return, the caller owns the response. Keep blocking reads on an I/O dispatcher and close the response with `use`.
 
+## Server-sent events
+
+Since 2.1.0 the core library supports GET subscriptions and streaming POST responses. Pass a Request with your method, body and headers. SSE disables caching and adds `Accept: text/event-stream` if absent.
+
+```kotlin
+import kotlinx.coroutines.flow.takeWhile
+import okcronet.CronetClient
+import okcronet.http.Request
+import okcronet.sse.EventSourceOptions
+import okcronet.sse.eventSourceFlow
+
+suspend fun subscribe(client: CronetClient, url: String) {
+    val request = Request.Builder().url(url).tag("feed").build()
+    val options = EventSourceOptions.Builder()
+        .idleTimeoutMillis(60_000)
+        .maxEventBytes(1024 * 1024)
+        .build()
+
+    client.eventSourceFlow(request, options)
+        .takeWhile { it.data != "[DONE]" }
+        .collect { event -> println(event.data) }
+}
+```
+
+Each collection starts a Call. Cancellation and early completion release the stream. SSE requires HTTP 200 with `text/event-stream`. HTTP 204 completes normally. Events include `id`, `type`, `data` and the latest valid `retryMillis` hint. Each subscription makes a single attempt. Set `Last-Event-ID` to resume explicitly and handle application-specific markers such as `[DONE]` in the collector.
+
+The client read timeout applies while waiting for headers. The event body idle timeout defaults to zero. The overall Call timeout still applies. Both a raw line and the joined event data default to a 1 MiB limit. Logging interceptors should skip body previews for event streams.
+
+```java
+import okcronet.sse.EventSource;
+import okcronet.sse.EventSourceListener;
+import okcronet.sse.EventSources;
+import okcronet.http.Response;
+
+// Inside a method with a CronetClient and Request
+EventSource stream = EventSources.createFactory(client).newEventSource(
+    request, new EventSourceListener() {
+        @Override public void onEvent(EventSource stream, String id, String type, String data) {
+            System.out.println(data);
+        }
+
+        @Override public void onFailure(EventSource stream, Throwable error, Response response) {
+            if (error != null) error.printStackTrace();
+        }
+    });
+```
+
+Callbacks run serially on background threads. The listener receives `onOpen` when a stream is accepted, `onClosed` for normal completion and `onFailure` for errors or `stream.cancel()`. Callback responses expose metadata with an empty body.
+
+## Line and byte streams
+
+```kotlin
+import okcronet.coroutines.byteFlow
+import okcronet.coroutines.lineFlow
+
+client.lineFlow(request).collect { line -> println(line) }
+client.byteFlow(request, chunkSize = 8192).collect { chunk -> println(chunk.size) }
+```
+
+Each example starts its own request. Both require HTTP 2xx, honor client timeouts and read at the collector's pace. Lines use UTF-8, default to a 1 MiB limit and include a final unterminated line. Each byte chunk is an independent ByteArray. Collect a Flow with a one-shot request body only once.
+
+`client.cancelAll("feed")` matches an untyped tag by value, including a Class object used as the tag. For `.tag<MyTag>(value)`, cancel by key with `client.cancelAll<MyTag>()`, `client.cancelAllByType(MyTag::class)` or Java's `client.cancelAllByType(MyTag.class)`. Cancellation covers queued calls, running calls and open response bodies on the shared dispatcher.
+
+Event, line and byte streams share 64 concurrent blocking reads. Additional reads wait for a slot and can exit on cancellation or an overall Call timeout. The body idle timeout starts when a read waits for data.
+
 ## POST
 ```kotlin
     // Create CronetClient

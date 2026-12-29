@@ -8,11 +8,16 @@ import okcronet.http.MediaType;
 import okcronet.http.Request;
 import okcronet.http.RequestBody;
 import okcronet.http.Response;
+import okcronet.sse.EventSource;
+import okcronet.sse.EventSourceListener;
+import okcronet.sse.EventSourceOptions;
+import okcronet.sse.EventSources;
 import okio.Buffer;
 import okio.BufferedSink;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
@@ -20,10 +25,44 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 public class JavaInteropTest {
     private final TestEngine engine = new TestEngine((builder, callback) ->
             new FakeRequest(callback, new byte[0], new Info(), 1));
+
+    @Test
+    public void classTagValueAndTypeKeyCancelIndependently() throws IOException {
+        CronetClient client = new CronetClient.Builder(engine).build();
+        Request request = new Request.Builder().url("https://example.com/").build();
+        Call plain = client.newCall(request.newBuilder().tag(String.class).build());
+        Call typed = client.newCall(request.newBuilder().tag(String.class, "screen").build());
+        try (Response first = plain.execute(); Response second = typed.execute()) {
+            client.cancelAll(String.class);
+            assertTrue(plain.isCanceled());
+            assertFalse(typed.isCanceled());
+            client.cancelAllByType(String.class);
+            assertTrue(typed.isCanceled());
+        }
+    }
+
+    @Test
+    public void eventSourceReportsInvalidContentTypeWithMetadata() throws Exception {
+        CronetClient client = new CronetClient.Builder(engine).build();
+        Request request = new Request.Builder().url("https://example.com/").build();
+        EventSourceOptions options = new EventSourceOptions.Builder()
+                .idleTimeoutMillis(1000).maxEventBytes(4096).build();
+        CompletableFuture<Integer> status = new CompletableFuture<>();
+        EventSource source = EventSources.createFactory(client, options)
+                .newEventSource(request, new EventSourceListener() {
+                    @Override public void onFailure(EventSource source, Throwable t, Response response) {
+                        status.complete(response.getCode());
+                    }
+                });
+        assertEquals("text/event-stream", source.request().header("Accept"));
+        assertEquals(200, status.get(2, TimeUnit.SECONDS).intValue());
+        source.cancel();
+    }
 
     @Test
     public void legacyBodyAndCheckedForwardingOverrides() throws IOException {

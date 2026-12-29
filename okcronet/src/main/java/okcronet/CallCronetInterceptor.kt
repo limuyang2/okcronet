@@ -225,7 +225,12 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 downloads.remove(callback)
                 chainFinished && downloads.isEmpty()
             }
-            if (finished) (call as? RealCall)?.bodyEnded()
+            if (finished) {
+                (call as? RealCall)?.bodyEnded()
+                // A final response can end before Cronet finishes reading a POST.
+                // Releasing the provider alone cannot wake an in-flight pipe read.
+                activeUpload.get()?.cancel()
+            }
             client.dispatcher.released(callback)
         }
         client.dispatcher.track(callback, call)

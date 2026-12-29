@@ -18,10 +18,11 @@ class LogInterceptor(
         val requestParameter = response.request
         val responseInfo = response.urlResponseInfo
 
-        val bodyPreview = if (previewByteLimit > 0L && response.body != null) {
-            runCatching { response.peekBody(previewByteLimit).string() }.getOrElse { "" }
-        } else {
-            "(二进制流，已跳过正文预览)"
+        val mime = response.header("Content-Type")?.substringBefore(';')?.trim()
+        val bodyPreview = when {
+            mime.equals("text/event-stream", ignoreCase = true) -> "(事件流，已跳过正文预览)"
+            previewByteLimit <= 0L || response.body == null -> "(已跳过正文预览)"
+            else -> runCatching { response.peekBody(previewByteLimit).string() }.getOrElse { "" }
         }
 
         val requestHeaders = requestParameter.headers.map { HeaderPair(it.first, it.second) }

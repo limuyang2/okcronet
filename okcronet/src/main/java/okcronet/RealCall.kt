@@ -23,6 +23,7 @@
  */
 package okcronet
 
+import kotlinx.coroutines.Job
 import okcronet.http.Request
 import okcronet.http.Response
 import okcronet.upload.UploadReaderFactory
@@ -53,6 +54,11 @@ internal class RealCall(
 
     @Volatile
     private var state = State.ACTIVE
+
+    // A streaming read can be suspended waiting for a worker before it touches
+    // the network source. Cancel only that read, never the caller's coroutine.
+    @Volatile
+    internal var streamReadJob: Job? = null
 
     @Volatile
     override var isExecuted = false
@@ -111,6 +117,7 @@ internal class RealCall(
         if (!isExecuted) releaseUnusedUpload()
         dispatcher.cancelQueued(this)
         network.cancel(checkNotNull(cancellationException()))
+        streamReadJob?.cancel()
     }
 
     private fun expired() = effectiveDeadlineNanos?.let { it - System.nanoTime() <= 0L } == true

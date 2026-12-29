@@ -1,6 +1,7 @@
 package okcronet
 
 import okcronet.RealCall.AsyncCall
+import okcronet.http.Request
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.SynchronousQueue
@@ -133,6 +134,15 @@ class Dispatcher() {
     @Synchronized
     internal fun released(callback: SourceCallback) {
         downloads.remove(callback)
+    }
+
+    internal fun cancelMatching(matches: (Request) -> Boolean) {
+        // An arbitrary tag's equals() may re-enter the dispatcher. Snapshot queued calls
+        // first so that canceling a running call cannot promote them ahead of cancellation.
+        val calls = synchronized(this) {
+            readyAsyncCalls.keys.toSet() + runningCalls() + downloads.values
+        }
+        calls.filter { matches(it.request()) }.forEach { it.cancel() }
     }
 
     fun cancelAll() {

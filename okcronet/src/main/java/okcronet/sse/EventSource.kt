@@ -1,0 +1,58 @@
+package okcronet.sse
+
+import okcronet.http.Request
+import okcronet.http.Response
+
+/** A single subscription. Cancel it when the listener no longer needs events. */
+interface EventSource {
+    fun request(): Request
+    fun cancel()
+
+    fun interface Factory {
+        fun newEventSource(request: Request, listener: EventSourceListener): EventSource
+    }
+}
+
+/** Callbacks are serial on background threads. Response metadata has an empty body. */
+abstract class EventSourceListener {
+    open fun onOpen(eventSource: EventSource, response: Response) = Unit
+    open fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) = Unit
+    open fun onClosed(eventSource: EventSource) = Unit
+    open fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) = Unit
+}
+
+/** [retryMillis] is the latest valid server hint. A subscription never reconnects on its own. */
+data class ServerSentEvent(
+    val id: String?,
+    val type: String?,
+    val data: String,
+    val retryMillis: Long? = null
+)
+
+class EventSourceOptions private constructor(
+    val idleTimeoutMillis: Long,
+    val maxEventBytes: Int
+) {
+    class Builder {
+        private var idleTimeoutMillis = 0L
+        private var maxEventBytes = 1024 * 1024
+
+        /** Idle wait for body bytes after opening. Zero disables the idle timeout. */
+        fun idleTimeoutMillis(value: Long) = apply {
+            require(value >= 0) { "idleTimeoutMillis must be non-negative" }
+            idleTimeoutMillis = value
+        }
+
+        /** Limits both a raw line and the UTF-8 data of one event, including joining LFs. */
+        fun maxEventBytes(value: Int) = apply {
+            require(value > 0) { "maxEventBytes must be positive" }
+            maxEventBytes = value
+        }
+
+        fun build() = EventSourceOptions(idleTimeoutMillis, maxEventBytes)
+    }
+
+    internal companion object {
+        val DEFAULT = Builder().build()
+    }
+}

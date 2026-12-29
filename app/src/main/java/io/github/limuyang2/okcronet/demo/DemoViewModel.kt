@@ -21,6 +21,7 @@ import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody.Companion.toRequestBody
+import okcronet.sse.eventSourceFlow
 import org.chromium.net.RequestFinishedInfo
 import java.io.File
 import java.util.Date
@@ -36,6 +37,13 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _requestState = MutableStateFlow(RequestUiState())
     val requestState: StateFlow<RequestUiState> = _requestState.asStateFlow()
+
+    private val _events = MutableStateFlow(EventStreamUiState())
+    val events = _events.asStateFlow()
+    private var eventJob: Job? = null
+    private val eventClient = CronetClient.Builder(cronetEngine)
+        .addInterceptor(LogInterceptor(previewByteLimit = 0, onCaptured = ::appendLog))
+        .build()
 
     private val _downloadState = MutableStateFlow(DownloadUiState())
     val downloadState: StateFlow<DownloadUiState> = _downloadState.asStateFlow()
@@ -509,6 +517,52 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun editEvents(url: String, post: Boolean, body: String) {
+        _events.update { it.copy(url = url, post = post, body = body, errorMessage = null) }
+    }
+
+    fun startEvents() {
+        if (eventJob?.isActive == true) return
+        val config = _events.value
+        _events.value = config.copy(
+            status = TransferStatus.Running, eventCount = 0, messages = emptyList(), errorMessage = null
+        )
+        eventJob = viewModelScope.launch {
+            try {
+                val builder = Request.Builder().url(config.url.trim())
+                if (config.post) builder.post(config.body.toRequestBody(JSON_MEDIA_TYPE))
+                eventClient.eventSourceFlow(builder.build()).collect { event ->
+                    val message = buildString {
+                        append(event.type?.take(80) ?: "message")
+                        event.id?.let { append("  ·  ").append(it.take(80)) }
+                        appendLine()
+                        append(event.data.take(2048))
+                        if (event.data.length > 2048) append("…")
+                    }
+                    _events.update {
+                        it.copy(
+                            eventCount = it.eventCount + 1,
+                            messages = (listOf(message) + it.messages).take(MAX_LOG_ENTRIES)
+                        )
+                    }
+                }
+                _events.update { it.copy(status = TransferStatus.Completed) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.update {
+                    it.copy(status = TransferStatus.Failed, errorMessage = e.message ?: e.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
+    fun stopEvents() {
+        if (_events.value.status != TransferStatus.Running) return
+        eventJob?.cancel()
+        _events.update { it.copy(status = TransferStatus.Canceled) }
+    }
+
     fun clearLogs() {
         _logs.value = emptyList()
     }
@@ -545,6 +599,7 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         cancelRequest()
+        stopEvents()
         cancelDownload()
         cancelUpload()
         metricsExecutor.shutdownNow()

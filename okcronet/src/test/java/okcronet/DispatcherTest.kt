@@ -39,6 +39,63 @@ class DispatcherTest {
     private fun request(host: String) = Request.Builder().url("https://$host/").build()
 
     @Test
+    fun tagCancellationReachesQueuedRunningAndDeliveredCallsOnlyOnSharedDispatcher() {
+        val tagged = request("a.test").newBuilder().tag("screen").build()
+        val open = client.newCall(tagged)
+        val other = client.newCall(tagged.newBuilder().tag("other").build())
+        val isolated = client.newBuilder().setDispatcher(Dispatcher()).build().newCall(tagged)
+        val failures = CountDownLatch(2)
+        val callback = TestCallback(failure = { failures.countDown() })
+        open.execute().use {
+            other.execute().use {
+                isolated.execute().use {
+                    val running = client.newCall(tagged).also { it.enqueue(callback) }
+                    val queued = client.newCall(tagged).also { it.enqueue(callback) }
+                    val survivor = enqueue("a.test")
+                    client.newBuilder().build().cancelAll("screen")
+                    assertTrue(listOf(open, running, queued).all { it.isCanceled })
+                    assertFalse(listOf(other, survivor, isolated).any { it.isCanceled })
+                    assertEquals(listOf(survivor), dispatcher.queuedCalls())
+                    repeat(2) { tasks.remove().run() }
+                    assertTrue(failures.await(2, TimeUnit.SECONDS))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun classObjectsCanBeUntypedTags() {
+        val request = request("a.test")
+        val plain = client.newCall(request.newBuilder().tag(String::class.java).build())
+        val keyed = client.newCall(request.newBuilder().tag(String::class, "value").build())
+        plain.execute().use {
+            keyed.execute().use {
+                client.cancelAll(String::class.java)
+                assertTrue(plain.isCanceled)
+                assertFalse(keyed.isCanceled)
+                client.cancelAllByType(String::class)
+                assertTrue(keyed.isCanceled)
+            }
+        }
+    }
+
+    @Test
+    fun typedCancellationMatchesTheKeyAndKeepsUntypedTagDistinct() {
+        val base = request("a.test")
+        val keyed = client.newCall(base.newBuilder().tag<String>("group").build())
+        val plain = client.newCall(base.newBuilder().tag("group").build())
+        keyed.execute().use {
+            plain.execute().use {
+                client.cancelAll<String>()
+                assertTrue(keyed.isCanceled)
+                assertFalse(plain.isCanceled)
+                client.cancelAll("group")
+                assertTrue(plain.isCanceled)
+            }
+        }
+    }
+
+    @Test
     fun defaultsAndExecutorPrecedence() {
         val defaults = CronetClient.Builder(engine).build().dispatcher
         assertEquals(64, defaults.maxRequests)

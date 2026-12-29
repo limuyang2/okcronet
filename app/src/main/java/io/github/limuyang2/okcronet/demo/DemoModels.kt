@@ -6,6 +6,7 @@ import java.util.Locale
 
 enum class DemoTab(val label: String) {
     Request("请求"),
+    Events("SSE"),
     Transfer("传输"),
     Logs("日志"),
 }
@@ -84,6 +85,16 @@ data class RequestUiState(
     val metrics: RequestMetrics? = null,
     val responseHeaders: List<HeaderPair> = emptyList(),
     val responseBody: String = "",
+    val errorMessage: String? = null,
+)
+
+data class EventStreamUiState(
+    val url: String = "",
+    val post: Boolean = false,
+    val body: String = """{"stream":true}""",
+    val status: TransferStatus = TransferStatus.Idle,
+    val eventCount: Long = 0,
+    val messages: List<String> = emptyList(),
     val errorMessage: String? = null,
 )
 
