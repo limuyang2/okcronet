@@ -4,7 +4,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.androidLibrary)
-    alias(libs.plugins.jetbrainsKotlinAndroid)
 
     `maven-publish`
     signing
@@ -24,12 +23,12 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
 
     kotlin {
-        jvmToolchain(17)
+        jvmToolchain(21)
     }
 
     publishing {
@@ -46,11 +45,13 @@ dependencies {
     implementation(libs.squareup.okio)
 
     compileOnly(libs.cronet.api)
+    testImplementation(libs.cronet.api)
+    testImplementation(libs.junit)
 }
 
 //---------- maven upload info -----------------------------------
 
-val versionName = "1.0.11"
+val versionName = "2.0.0"
 
 var signingKeyId = ""//签名的密钥后8位
 var signingPassword = ""//签名设置的密码
@@ -59,24 +60,20 @@ var secretKeyRingFile = ""//生成的secring.gpg文件目录
 
 val localProperties: File = project.rootProject.file("local.properties")
 
-try {
-    if (localProperties.exists()) {
-        println("Found secret props file, loading props")
-        val properties = Properties()
+if (localProperties.exists()) {
+    println("Found secret props file, loading props")
+    val properties = Properties()
 
-        InputStreamReader(FileInputStream(localProperties), Charsets.UTF_8).use { reader ->
-            properties.load(reader)
-        }
-        signingKeyId = properties.getProperty("signing.keyId")
-        signingPassword = properties.getProperty("signing.password")
-        secretKeyRingFile = properties.getProperty("signing.secretKeyRingFile")
-
-    } else {
-        println("No props file, loading env vars")
+    InputStreamReader(FileInputStream(localProperties), Charsets.UTF_8).use { reader ->
+        properties.load(reader)
     }
-} catch (_: Exception) {
-}
+    signingKeyId = properties.getProperty("signing.keyId")
+    signingPassword = properties.getProperty("signing.password")
+    secretKeyRingFile = properties.getProperty("signing.secretKeyRingFile")
 
+} else {
+    println("No props file, loading env vars")
+}
 
 afterEvaluate {
 

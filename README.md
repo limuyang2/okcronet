@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png" />
+  <img alt="okcronet" src="docs/assets/banner-light.png" width="100%" />
+</picture>
+
 # okcronet
 A network request library similar to OKHTTP, implemented using Cronet
 
@@ -19,7 +25,7 @@ For answers about `okhttp`'s support for HTTP3/QUIC, you can view this [issues](
 You need to reference both the OkCronet library and the Cronet library.
 ## okcronet Library:
 ```
-implementation("io.github.limuyang2:okcronet:1.0.11")
+implementation("io.github.limuyang2:okcronet:2.0.0")
 ```
 
 ## Cronet Library:
@@ -57,17 +63,33 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
             httpCacheDir.mkdir()
         }
 
-        CronetEngine.Builder(
-            NativeCronetEngineBuilderImpl(this.applicationContext)
-        )
+        CronetEngine.Builder(this.applicationContext)
             .setStoragePath(httpCacheDir.absolutePath)
             .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK, 1048576)
             .enableHttp2(true)
             .enableQuic(true)
-            .setThreadPriority(-1)
             .enableBrotli(true)
             .build()
     }
+```
+
+## Scheduling and timeouts
+
+`enqueue()` runs up to 64 calls at once and 16 per original host. Set `Dispatcher.maxRequests` and `maxRequestsPerHost` on a dispatcher passed to `setDispatcher()` to customize these limits. Calls run in queue order, skipping hosts at capacity. The slot is released when the callback returns. `execute()` runs on the calling thread.
+
+`setCallTimeoutMillis()` defaults to `0L` (unlimited). The earlier of this limit and a deadline set on `call.timeout()` covers queueing, cookies, redirects, upload and download through body EOF or close, including pauses. After `onResponse`, a timeout raises `CronetTimeoutException` during body reads.
+
+`CronetClient.newBuilder()` copies the settings, interceptors and request annotations. Derived clients share the engine and, by default, the dispatcher, including its concurrency limits and `cancelAll()`. Use `setDispatcher()` or `setCallbackExecutorService()` for separate scheduling. An explicit dispatcher takes precedence.
+
+In an interceptor, pass the request to the chain returned by `withReadTimeout()` or `withWriteTimeout()`. The override applies to that `proceed()` and its redirects. Zero disables the corresponding idle timeout. The call deadline still applies.
+
+```kotlin
+val client = CronetClient.Builder(cronetEngine).build()
+val transferClient = client.newBuilder().addInterceptor { chain ->
+    chain.withReadTimeout(15, TimeUnit.SECONDS)
+        .withWriteTimeout(30, TimeUnit.SECONDS)
+        .proceed(chain.request())
+}.build()
 ```
 
 ## GET
@@ -82,9 +104,36 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
         .build()
 
     // Initiate network requests synchronously
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 
 ```
+
+`response.header(name, defaultValue)` returns the last matching value or the default (`null` if omitted). `response.headers(name)` returns all matching values in order. Both lookups ignore case and use the cached `response.headers`.
+
+## Kotlin coroutines
+
+The optional module includes the core library and kotlinx-coroutines-core. Supply a Cronet implementation as above.
+
+```kotlin
+implementation("io.github.limuyang2:okcronet-coroutines:2.0.0")
+```
+
+```kotlin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okcronet.CronetClient
+import okcronet.coroutines.executeAsync
+import okcronet.http.Request
+
+suspend fun fetch(client: CronetClient, request: Request): String? =
+    client.newCall(request).executeAsync().use { response ->
+        withContext(Dispatchers.IO) { response.body?.string() }
+    }
+```
+
+Each call executes once. `executeAsync()` uses `enqueue()` and returns HTTP error responses too. Canceling the coroutine while waiting cancels the call and closes any undelivered body. A request timeout propagates as `CronetTimeoutException`. After return, the caller owns the response. Keep blocking reads on an I/O dispatcher and close the response with `use`.
 
 ## POST
 ```kotlin
@@ -101,8 +150,80 @@ The usage is consistent with the usage of okhttp. There is just one more `Cronet
         .build()
 
     // Initiate network requests synchronously
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 ```
+
+For `FormBody`, `name(index)` and `value(index)` decode percent escapes as UTF-8 and treat `+` as a space. The charset in `FormBody.Builder(charset)` controls encoding only. Use `encodedName(index)` and `encodedValue(index)` for the wire representation.
+
+## Download progress and short pauses
+
+Run the download on an I/O thread. The convenience listener runs on the Android main thread and coalesces intermediate events over 100 ms. Use `downloadProgress(null)` to remove it.
+
+```kotlin
+val request = Request.Builder()
+    .url("https://example.com/file.bin")
+    .downloadProgress { downloadedBytes, totalBytes ->
+        println("$downloadedBytes / $totalBytes")
+    }
+    .build()
+
+cronetClient.newCall(request).execute().use { response ->
+    check(response.isSuccessful)
+    file.outputStream().use { output ->
+        checkNotNull(response.body).byteStream().copyTo(output)
+    }
+}
+```
+
+Use `downloadProgress(executor, 100L) { call, event -> ... }` for detailed events. Progress counts body bytes delivered to Okio, including bytes buffered by prefetch or `peekBody()`. The total is -1 for transparent decompression or an unknown length. Reading EOF sets `bodyComplete`. Closing early drops queued progress.
+
+Obtain `response.downloadControl` inside `use`. Another thread can call `pause()` and `resume()`. Pausing suspends the idle read timer while an explicit deadline still applies. Okio can serve already buffered bytes and one pending network read may complete. Use `call.cancel()` or `cronetClient.cancelAll()` to terminate a paused download.
+
+`receivedBytes` counts body bytes from Cronet and `deliveredBytes` counts bytes handed to Okio. For a new request, resume from the synced file offset and check the resource validator and the 206 Content-Range before appending. The control manages a short pause within one response. The file task owns persistent checkpoints.
+
+## Upload progress
+
+Register progress on the request. The simple callback runs on Android's main thread. Intermediate updates are coalesced over 100 ms. The total is `-1` for a body of unknown length.
+
+```kotlin
+import okcronet.http.Request
+import okcronet.http.RequestBody.Companion.toRequestBody
+
+val request = Request.Builder()
+    .url("https://example.com/upload")
+    .post(file.toRequestBody())
+    .uploadProgress { uploadedBytes, totalBytes ->
+        println("$uploadedBytes / $totalBytes")
+    }
+    .build()
+```
+
+For a custom executor, interval in milliseconds and attempt number, use the detailed listener. Here `body` is a RequestBody and `executor` is a Java Executor.
+
+```java
+Request request = new Request.Builder()
+    .url("https://example.com/upload")
+    .post(body)
+    .uploadProgress(executor, 100L, (call, event) -> {
+        System.out.println(event.getAttempt() + " " + event.getUploadedBytes()
+                + "/" + event.getTotalBytes() + " complete=" + event.getBodyComplete());
+    })
+    .build();
+```
+
+Progress counts bytes provided to Cronet, including multipart framing. Check the HTTP response for server success. Each successful rewind starts a new attempt from zero. An empty body completes at 0/0. Set the interval to 0 to request frequent updates. A busy listener may skip intermediate values. Call `uploadProgress(null)` to remove the listener.
+
+## Request body ownership and replay
+
+Keep files and byte arrays stable until the call finishes. Override `RequestBody.isOneShot()` to return `true` for a source that can be consumed at most once. Skip pre-reading it in interceptors and supply a fresh body for each call, including clones. A zero-length upload can skip `writeTo()`. A multipart body inherits this flag from any one-shot part.
+
+`ForwardingRequestBody` exposes its `delegate` (`delegate()` in Java) and forwards the flag, type, length and writes. Override `length()` if a transformation changes the byte count, using `-1L` for an unknown length. The upload runs a wrapper as a custom stream so its `writeTo()` overrides take effect.
+
+Passing a `ParcelFileDescriptor` transfers ownership to the upload, including through wrappers and nested parts. Supply a fresh descriptor for each call. Regular files start at byte zero. If you create an upload provider directly, close it even when no reads occur.
+
+Within a single upload, the reader decides whether a 307 or 308 can replay the data. A bare regular descriptor can rewind. A top-level one-shot stream (including a wrapped descriptor), a custom stream over 1 MiB or one of unknown length can rewind only before reading starts. Other fixed-length custom streams up to 1 MiB are buffered. Custom multipart parts share 64 KiB of replay memory and spill to a temporary file, released when the upload closes.
 
 # Proguard
 You need to add obfuscation rules for `cronet`. If you are using the version officially provided by Google, it will be included automatically.

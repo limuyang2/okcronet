@@ -23,29 +23,17 @@
  */
 package okcronet
 
-import okcronet.http.MediaType
-import okcronet.http.ResponseBody
-import okio.BufferedSource
+/** Request-body bytes supplied to Cronet in a single upload attempt. */
+class UploadProgress internal constructor(
+    /** Starts at 1 and increases on a successful rewind or a new upload in the same call. */
+    val attempt: Int,
+    val uploadedBytes: Long,
+    /** -1 for a chunked upload. Includes all multipart headers and boundaries. */
+    val totalBytes: Long,
+    /** True when the body has ended. The HTTP result is delivered separately. */
+    val bodyComplete: Boolean
+)
 
-internal abstract class CronetTransportResponseBody protected constructor(private val delegate: ResponseBody) :
-    ResponseBody() {
-
-    override fun contentType(): MediaType? {
-        return delegate.contentType()
-    }
-
-    override fun contentLength(): Long {
-        return delegate.contentLength()
-    }
-
-    override fun source(): BufferedSource {
-        return delegate.source()
-    }
-
-    override fun close() {
-        delegate.close()
-        customCloseHook()
-    }
-
-    protected abstract fun customCloseHook()
+fun interface UploadProgressListener {
+    fun onProgress(call: Call, progress: UploadProgress)
 }

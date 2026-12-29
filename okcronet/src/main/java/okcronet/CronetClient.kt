@@ -29,9 +29,9 @@ import okcronet.http.CookieJar
 import okcronet.http.Request
 import org.chromium.net.CronetEngine
 import org.chromium.net.RequestFinishedInfo
+import java.util.Collections
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 
 /**
  * @author 李沐阳
@@ -40,7 +40,6 @@ import java.util.concurrent.Executors
  */
 class CronetClient private constructor(
     val cronetEngine: CronetEngine,
-    val responseCallbackExecutor: Executor,
     val readTimeoutMillis: Long,
     val writeTimeoutMillis: Long,
     val callTimeoutMillis: Long,
@@ -53,20 +52,19 @@ class CronetClient private constructor(
      */
     val requestFinishedInfoListener: RequestFinishedInfo.Listener?,
     val networkHandle: Long?,
-    val trafficStatsTag: Int?,
     val annotationList: List<Any>?,
-    val dispatcher: Dispatcher = Dispatcher()
+    val dispatcher: Dispatcher
 ) : Call.Factory {
 
-    init {
-        this
-    }
+    /** Runs asynchronous calls and their callbacks. Queued cancellations use separate workers. */
+    val responseCallbackExecutor: Executor get() = dispatcher.executorService
 
     override fun newCall(request: Request): Call = RealCall(this, request)
 
-    /**
-     * Cancel all calls
-     */
+    /** Copies the configuration, sharing the engine and, by default, the dispatcher and cancelAll(). */
+    fun newBuilder(): Builder = Builder(this)
+
+    /** Cancels queued calls, running calls and open downloads on the shared dispatcher. */
     fun cancelAll() {
         dispatcher.cancelAll()
     }
@@ -75,7 +73,9 @@ class CronetClient private constructor(
         private var readTimeoutMillis: Long = 5_000L
         private var writeTimeoutMillis: Long = 5_000L
 
-        private var callTimeoutMillis: Long = 10_000L
+        private var callTimeoutMillis: Long = 0L
+        private var dispatcher: Dispatcher? = null
+        private var inheritedDispatcher: Dispatcher? = null
         private var callbackExecutorService: ExecutorService? = null
         private var cookieJar: CookieJar? = null
         private var isFollowRedirect: Boolean = true
@@ -84,35 +84,37 @@ class CronetClient private constructor(
 
         private var requestFinishedInfoListener: RequestFinishedInfo.Listener? = null
         private var networkHandle: Long? = null
-        private var trafficStatsTag: Int? = null
         private var annotationList: MutableList<Any>? = null
 
-        /**
-         * Set read timeout millis
-         * 读取超时
-         *
-         * @param readTimeoutMillis 毫秒
-         * @return
-         */
-        fun setReadTimeoutMillis(readTimeoutMillis: Long) = apply {
+        internal constructor(client: CronetClient) : this(client.cronetEngine) {
+            readTimeoutMillis = client.readTimeoutMillis
+            writeTimeoutMillis = client.writeTimeoutMillis
+            callTimeoutMillis = client.callTimeoutMillis
+            inheritedDispatcher = client.dispatcher
+            cookieJar = client.cookieJar
+            isFollowRedirect = client.isFollowRedirect
+            interceptors.addAll(client.interceptors)
+            requestFinishedInfoListener = client.requestFinishedInfoListener
+            networkHandle = client.networkHandle
+            annotationList = client.annotationList?.let { ArrayList(it) }
+        }
+
+        /** Limits cookie loading, response header waits and idle reads. Zero disables the limit. */
+        fun setReadTimeoutMillis(readTimeoutMillis: Long): Builder {
             check(readTimeoutMillis >= 0) {
                 "Read timeout mustn't be negative!"
             }
             this.readTimeoutMillis = readTimeoutMillis
+            return this
         }
 
-        /**
-         * Set write timeout millis
-         * 写入超时
-         *
-         * @param writeTimeoutMillis 毫秒
-         * @return
-         */
-        fun setWriteTimeoutMillis(writeTimeoutMillis: Long) = apply {
+        /** Limits upload inactivity and waiting for in-flight reads before rewind. Zero disables the limit. */
+        fun setWriteTimeoutMillis(writeTimeoutMillis: Long): Builder {
             check(writeTimeoutMillis >= 0) {
                 "Write timeout mustn't be negative!"
             }
             this.writeTimeoutMillis = writeTimeoutMillis
+            return this
         }
 
         /**
@@ -121,41 +123,38 @@ class CronetClient private constructor(
          * @param bool
          * @return
          */
-        fun setFollowRedirect(bool: Boolean) = apply {
+        fun setFollowRedirect(bool: Boolean): Builder {
             this.isFollowRedirect = bool
+            return this
         }
 
-        /**
-         * Set callback executor service
-         *
-         * @param callbackExecutorService
-         * @return
-         */
-        fun setCallbackExecutorService(callbackExecutorService: ExecutorService) = apply {
+        /** Shares concurrency limits and cancellation across clients using this dispatcher. */
+        fun setDispatcher(dispatcher: Dispatcher): Builder = apply {
+            this.dispatcher = dispatcher
+        }
+
+        /** Creates a dispatcher with this executor in place of any inherited dispatcher. [setDispatcher] wins. */
+        fun setCallbackExecutorService(callbackExecutorService: ExecutorService): Builder {
             this.callbackExecutorService = callbackExecutorService
+            return this
         }
 
         /**
-         * Set call timeout millis
-         *
-         * @param callTimeoutMillis milliseconds 毫秒
-         * @return
+         * Total time from enqueue or execute through response body EOF or close, including
+         * queueing, cookies, redirects, uploads and pauses. Zero (the default) disables this limit.
          */
-        fun setCallTimeoutMillis(callTimeoutMillis: Long) = apply {
+        fun setCallTimeoutMillis(callTimeoutMillis: Long): Builder {
             check(callTimeoutMillis >= 0) {
                 "Call timeout mustn't be negative!"
             }
             this.callTimeoutMillis = callTimeoutMillis
+            return this
         }
 
-        /**
-         * Set cookie
-         *
-         * @param cookieJar
-         * @return
-         */
-        fun setCookieJar(cookieJar: CookieJar) = apply {
+        /** Sets the cookie jar, or clears it with null. */
+        fun setCookieJar(cookieJar: CookieJar?): Builder {
             this.cookieJar = cookieJar
+            return this
         }
 
         /**
@@ -166,9 +165,13 @@ class CronetClient private constructor(
          * @param interceptor
          * @return
          */
-        fun addInterceptor(interceptor: Interceptor) = apply {
+        fun addInterceptor(interceptor: Interceptor): Builder {
             interceptors += interceptor
+            return this
         }
+
+        /** Edits this builder's interceptor order. Each [build] takes an independent snapshot. */
+        fun interceptors(): MutableList<Interceptor> = interceptors
 
         /**
          * Sets a listener that gets invoked after [org.chromium.net.UrlRequest.Callback.onCanceled],
@@ -188,8 +191,9 @@ class CronetClient private constructor(
          * @param listener the listener for finished requests.
          * @return the builder to facilitate chaining.
          */
-        fun setRequestFinishedInfoListener(listener: RequestFinishedInfo.Listener?) = apply {
+        fun setRequestFinishedInfoListener(listener: RequestFinishedInfo.Listener?): Builder {
             requestFinishedInfoListener = listener
+            return this
         }
 
         /**
@@ -201,7 +205,7 @@ class CronetClient private constructor(
          * Only available starting from Android Marshmallow.
          *
          * 将请求绑定到指定的网络句柄。Cronet将仅使用与此句柄关联的网络发送此请求。如果此网络断开连接，请求将
-         * 失败，确切的错误将取决于网络断开时请求处理的阶段。[android.net.Network.getNetworkHandle]
+         * 失败，确切的错误将取决于网络断开时请求处理的阶段。
          *
          * 仅从 Android M开始可用。
          *
@@ -210,28 +214,9 @@ class CronetClient private constructor(
          * @return the builder to facilitate chaining.
          */
         @RequiresApi(Build.VERSION_CODES.M)
-        fun bindToNetwork(networkHandle: Long) = apply {
+        fun bindToNetwork(networkHandle: Long): Builder {
             this.networkHandle = networkHandle
-        }
-
-        /**
-         * Sets {@link android.net.TrafficStats} tag to use when accounting socket traffic caused by
-         * this request. See {@link android.net.TrafficStats} for more information. If no tag is set
-         * (e.g. this method isn't called), then Android accounts for the socket traffic caused by
-         * this request as if the tag value were set to 0. <p> <b>NOTE:</b>Setting a tag disallows
-         * sharing of sockets with requests with other tags, which may adversely effect performance
-         * by prohibiting connection sharing. In other words use of multiplexed sockets (e.g. HTTP/2
-         * and QUIC) will only be allowed if all requests have the same socket tag.
-         *
-         * @param tag the tag value used to when accounting for socket traffic caused by this
-         *         request.
-         * Tags between 0xFFFFFF00 and 0xFFFFFFFF are reserved and used internally by system
-         * services like {@link android.app.DownloadManager} when performing traffic on behalf of an
-         * application.
-         * @return the builder to facilitate chaining.
-         */
-        fun setTrafficStatsTag(tag: Int) = apply {
-            trafficStatsTag = tag
+            return this
         }
 
         /**
@@ -245,33 +230,38 @@ class CronetClient private constructor(
          * {@link RequestFinishedInfo}.
          * @return the builder to facilitate chaining.
          */
-        fun addRequestAnnotation(annotation: Any) = apply {
+        fun addRequestAnnotation(annotation: Any): Builder {
             (annotationList ?: ArrayList<Any>().apply {
                 annotationList = this
             }).add(annotation)
+            return this
         }
 
+        /** Clears all annotations, including those copied from the parent client. */
+        fun clearRequestAnnotations(): Builder = apply {
+            annotationList = null
+        }
 
         fun build(): CronetClient {
             return CronetClient(
                 cronetEngine,
-                callbackExecutorService ?: fixedThreadPool,
                 readTimeoutMillis,
                 writeTimeoutMillis,
                 callTimeoutMillis,
                 cookieJar,
                 isFollowRedirect,
-                interceptors,
+                Collections.unmodifiableList(ArrayList(interceptors)).requireNoNulls(),
                 requestFinishedInfoListener,
                 networkHandle,
-                trafficStatsTag,
-                annotationList
+                annotationList?.let { Collections.unmodifiableList(ArrayList(it)) },
+                dispatcher
+                    ?: callbackExecutorService?.let(::Dispatcher)
+                    ?: inheritedDispatcher
+                    ?: Dispatcher()
             )
         }
 
-        companion object {
-            private val fixedThreadPool = Executors.newFixedThreadPool(4)
-        }
+        companion object
     }
 
 }

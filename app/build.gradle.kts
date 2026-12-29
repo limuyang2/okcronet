@@ -1,16 +1,20 @@
 plugins {
     alias(libs.plugins.androidApplication)
-    alias(libs.plugins.jetbrainsKotlinAndroid)
+    alias(libs.plugins.kotlinCompose)
 }
 
 android {
     namespace = "io.github.limuyang2.okcronet"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "io.github.limuyang2.okcronet"
-        minSdk = 23
-        targetSdk = 36
+        minSdk = 24
+        targetSdk = 37
         versionCode = 1
         versionName = "1.0"
 
@@ -34,26 +38,43 @@ android {
         jvmToolchain(21)
     }
     buildFeatures {
-        viewBinding = true
+        compose = true
+    }
+
+    // Only the opt-in loopback suite needs HTTP on 127.0.0.1.
+    if (providers.gradleProperty("uploadLoopbackTests").orNull == "true") {
+        sourceSets.getByName("debug") {
+            manifest.srcFile("src/uploadTest/AndroidManifest.xml")
+            res.directories.add("src/uploadTest/res")
+        }
+        sourceSets.getByName("androidTest").kotlin.directories.add("src/uploadTest/kotlin")
     }
 }
 
 dependencies {
-
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.appcompat)
-    implementation(libs.material)
-    implementation(libs.androidx.activity)
-    implementation(libs.androidx.constraintlayout)
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.ktx)
+    implementation(libs.kotlinx.coroutines.android)
+
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.squareup.okio)
-
     implementation(project(":okcronet"))
+    implementation(libs.cronet.api)
+    implementation(libs.cronet.bundled)
 
-    implementation("org.chromium.net:cronet-api:141.7340.3")
-    implementation("org.chromium.net:cronet-common:141.7340.3")
-    implementation("org.chromium.net:cronet-embedded:141.7340.3")
+    testImplementation(libs.junit)
+    // Kept for library-level FileDescriptorUploadTest and opt-in uploadTest loopback suite.
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(project(":okcronet-coroutines"))
 }

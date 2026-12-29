@@ -23,6 +23,17 @@
  */
 package okcronet
 
-import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.concurrent.TimeUnit
 
-class CronetTimeoutException : IOException("Time out")
+class CronetTimeoutException(message: String = "Time out") : InterruptedIOException(message)
+
+internal fun remainingNanos(timeoutMillis: Long, deadlineNanos: Long?, since: Long = System.nanoTime()): Long {
+    val now = System.nanoTime()
+    val idle = if (timeoutMillis == 0L) {
+        Long.MAX_VALUE
+    } else {
+        TimeUnit.MILLISECONDS.toNanos(timeoutMillis) - (now - since)
+    }
+    return minOf(idle, deadlineNanos?.minus(now) ?: Long.MAX_VALUE)
+}

@@ -80,15 +80,18 @@ class Cookie private constructor(
 
     /**
      * Returns true if this cookie's domain should be interpreted as a single host name, or false if
-     * it should be interpreted as a pattern. This flag will be false if its `Set-Cookie` header
-     * included a `domain` attribute.
+     * it should be interpreted as a pattern.
      *
      * For example, suppose the cookie's domain is `example.com`. If this flag is true it matches
      * **only** `example.com`. If this flag is false it matches `example.com` and all subdomains
      * including `api.example.com`, `www.example.com`, and `beta.api.example.com`.
      */
-    val hostOnly: Boolean // True unless 'domain' is present.
+    val hostOnly: Boolean,
+
+    /** The SameSite attribute as supplied by the server. */
+    val sameSite: String?
 ) {
+    fun newBuilder(): Builder = Builder(this)
 
     /**
      * Returns true if this cookie should be included on a request to [url]. In addition to this
@@ -117,7 +120,8 @@ class Cookie private constructor(
                 other.secure == secure &&
                 other.httpOnly == httpOnly &&
                 other.persistent == persistent &&
-                other.hostOnly == hostOnly
+                other.hostOnly == hostOnly &&
+                other.sameSite == sameSite
     }
 
     override fun hashCode(): Int {
@@ -131,6 +135,7 @@ class Cookie private constructor(
         result = 31 * result + httpOnly.hashCode()
         result = 31 * result + persistent.hashCode()
         result = 31 * result + hostOnly.hashCode()
+        result = 31 * result + sameSite.hashCode()
         return result
     }
 
@@ -174,7 +179,7 @@ class Cookie private constructor(
                 append("; httponly")
             }
 
-            return toString()
+            if (sameSite != null) append("; samesite=").append(sameSite)
         }
 
 
@@ -192,6 +197,22 @@ class Cookie private constructor(
         private var httpOnly = false
         private var persistent = false
         private var hostOnly = false
+        private var sameSite: String? = null
+
+        constructor()
+
+        internal constructor(cookie: Cookie) {
+            name = cookie.name
+            value = cookie.value
+            expiresAt = cookie.expiresAt
+            domain = cookie.domain
+            path = cookie.path
+            secure = cookie.secure
+            httpOnly = cookie.httpOnly
+            persistent = cookie.persistent
+            hostOnly = cookie.hostOnly
+            sameSite = cookie.sameSite
+        }
 
         fun name(name: String) = apply {
             require(name.trim() == name) { "name is not trimmed" }
@@ -243,6 +264,11 @@ class Cookie private constructor(
             this.httpOnly = true
         }
 
+        fun sameSite(sameSite: String) = apply {
+            require(sameSite.trim() == sameSite) { "sameSite is not trimmed" }
+            this.sameSite = sameSite
+        }
+
         fun build(): Cookie {
             return Cookie(
                 name ?: throw NullPointerException("builder.name == null"),
@@ -253,7 +279,8 @@ class Cookie private constructor(
                 secure,
                 httpOnly,
                 persistent,
-                hostOnly
+                hostOnly,
+                sameSite
             )
         }
     }
@@ -319,6 +346,7 @@ class Cookie private constructor(
             var httpOnly = false
             var hostOnly = true
             var persistent = false
+            var sameSite: String? = null
 
             var pos = cookiePairEnd + 1
             val limit = setCookie.length
@@ -367,6 +395,9 @@ class Cookie private constructor(
                     attributeName.equals("httponly", ignoreCase = true) -> {
                         httpOnly = true
                     }
+                    attributeName.equals("samesite", ignoreCase = true) -> {
+                        sameSite = attributeValue
+                    }
                 }
 
                 pos = attributePairEnd + 1
@@ -393,15 +424,11 @@ class Cookie private constructor(
             if (domain == null) {
                 domain = urlHost
             } else if (!domainMatch(urlHost, domain)) {
-                return null // No domain match? This is either incompetence or malice!
+                return null
+            } else if (PublicSuffixDatabase.get().getEffectiveTldPlusOne(domain) == null) {
+                if (domain != urlHost) return null
+                hostOnly = true
             }
-
-            // If the domain is a suffix of the url host, it must not be a public suffix.
-//            if (urlHost.length != domain.length &&
-//                PublicSuffixDatabase.get().getEffectiveTldPlusOne(domain) == null
-//            ) {
-//                return null
-//            }
 
             // If the path is absent or didn't start with '/', use the default path. It's a string like
             // '/foo/bar' for a URL like 'http://example.com/foo/bar/baz'. It always starts with '/'.
@@ -413,7 +440,7 @@ class Cookie private constructor(
 
             return Cookie(
                 cookieName, cookieValue, expiresAt, domain, path, secureOnly, httpOnly,
-                persistent, hostOnly
+                persistent, hostOnly, sameSite
             )
         }
 

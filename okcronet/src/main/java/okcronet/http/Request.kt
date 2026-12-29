@@ -23,11 +23,18 @@
  */
 package okcronet.http
 
+import okcronet.DownloadProgressConfig
+import okcronet.DownloadProgressListener
+import okcronet.UploadProgressListener
 import okcronet.http.HttpUrl.Companion.toHttpUrl
 import okcronet.http.RequestBody.Companion.EMPTY_REQUEST_BODY
+import okcronet.transfer.MainThreadExecutor
+import okcronet.upload.UploadProgressConfig
 import org.chromium.net.UrlRequest
 import java.io.IOException
+import java.net.ProtocolException
 import java.net.URL
+import java.util.concurrent.Executor
 import kotlin.reflect.KClass
 import kotlin.reflect.cast
 
@@ -80,6 +87,33 @@ class Request private constructor(
 
     fun newBuilder(): Builder = Builder(this)
 
+    internal fun redirect(code: Int, location: String): Request {
+        val target = url.resolve(location) ?: throw ProtocolException("Invalid redirect URL")
+        val toGet = when (code) {
+            301, 302 -> method == "POST"
+            303 -> method != "HEAD"
+            else -> false
+        }
+        val next = headers.newBuilder()
+        if (toGet) {
+            next.removeAll("Content-Length")
+            next.removeAll("Transfer-Encoding")
+            next.removeAll("Content-Type")
+            next.removeAll("Content-Encoding")
+        }
+        if (url.scheme != target.scheme || url.host != target.host || url.port != target.port) {
+            next.removeAll("Cookie")
+            next.removeAll("Authorization")
+            next.removeAll("Proxy-Authorization")
+            next.removeAll("Host")
+        }
+        // The upload reader has already bound the length and file for this body.
+        return Request(
+            target, if (toGet) "GET" else method, next.build(), if (toGet) null else body,
+            priority, disableCache, tags
+        )
+    }
+
     class Builder {
         private var url: HttpUrl? = null
         private var method: String
@@ -100,6 +134,8 @@ class Request private constructor(
             this.url = request.url
             this.method = request.method
             this.body = request.body
+            this.priority = request.priority
+            this.disableCache = request.disableCache
             this.tags =
                 when {
                     request.tags.isEmpty() -> mapOf()
@@ -194,6 +230,34 @@ class Request private constructor(
 
         fun post(body: RequestBody) = method("POST", body)
 
+        /**
+         * Observe request-body bytes on the main thread, coalescing updates over 100 ms.
+         * The total is -1 for unknown lengths. Pass null to remove the observer.
+         */
+        fun uploadProgress(listener: ((uploadedBytes: Long, totalBytes: Long) -> Unit)?): Builder =
+            tag(UploadProgressConfig::class, listener?.let { UploadProgressConfig.mainThread(it) })
+
+        /** Receive per-attempt progress asynchronously. A slow observer may skip intermediate values. */
+        fun uploadProgress(
+            executor: Executor,
+            intervalMillis: Long,
+            listener: UploadProgressListener
+        ): Builder = tag(UploadProgressConfig::class, UploadProgressConfig(executor, intervalMillis, listener))
+
+        /** Observe decoded bytes delivered to Okio on the main thread. Pass null to remove. */
+        fun downloadProgress(listener: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?): Builder {
+            if (listener == null) return tag(DownloadProgressConfig::class, null)
+            return downloadProgress(MainThreadExecutor, 100L) { _, event ->
+                listener(event.downloadedBytes, event.totalBytes)
+            }
+        }
+
+        /** Intermediate events may be coalesced when the observer is busy. */
+        fun downloadProgress(
+            executor: Executor,
+            intervalMillis: Long,
+            listener: DownloadProgressListener
+        ): Builder = tag(DownloadProgressConfig::class, DownloadProgressConfig(executor, intervalMillis, listener))
 
         fun delete(body: RequestBody = EMPTY_REQUEST_BODY) = method("DELETE", body)
 
@@ -275,30 +339,27 @@ class Request private constructor(
                 body,
                 priority,
                 disableCache,
-                tags,
+                tags.toMap(),
             )
         }
 
         private fun handleHeader() {
-            if (body != null) {
-                val contentLength: Long = try {
-                    body!!.length()
-                } catch (e: IOException) {
-                    throw RuntimeException(e)
-                }
-                if (contentLength != -1L) {
-                    headers["Content-Length"] = contentLength.toString()
-
-                    val contentType: String? = headers["Content-Type"] ?: body!!.contentType()?.toString()
-
-                    if (contentType == null) {
-                        // Cronet 始终要求当存在 body 时，也要存在 Content-Type。
-                        headers["Content-Type"] = "application/octet-stream"
-                    } else {
-                        headers["Content-Type"] = contentType
-                    }
-                }
+            val body = body ?: return
+            val contentLength = try {
+                body.length()
+            } catch (e: IOException) {
+                throw RuntimeException(e)
             }
+            if (contentLength == -1L) {
+                headers.removeAll("Content-Length")
+            } else {
+                headers["Content-Length"] = contentLength.toString()
+            }
+
+            // Cronet requires Content-Type for chunked uploads too.
+            headers["Content-Type"] = headers["Content-Type"]
+                ?: body.contentType()?.toString()
+                ?: "application/octet-stream"
         }
 
         private companion object {

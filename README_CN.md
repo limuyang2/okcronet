@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png" />
+  <img alt="okcronet" src="docs/assets/banner-light.png" width="100%" />
+</picture>
+
 # okcronet
 类似 okhttp 的网络请求库，使用 Cronet 实现
 
@@ -20,7 +26,7 @@ Google 提供了一个 `okhttp` 到 `Cronet` 的桥接实现 [cronet-transport-f
 ## 引入本库
 ```
     // 引入本库
-    implementation("io.github.limuyang2:okcronet:1.0.11")
+    implementation("io.github.limuyang2:okcronet:2.0.0")
 ```
 
 ## 引入 Cronet 库
@@ -64,17 +70,33 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
             httpCacheDir.mkdir()
         }
 
-        CronetEngine.Builder(
-            NativeCronetEngineBuilderImpl(this.applicationContext)
-        )
+        CronetEngine.Builder(this.applicationContext)
             .setStoragePath(httpCacheDir.absolutePath)
             .enableHttpCache(CronetEngine.Builder.HTTP_CACHE_DISK, 1048576)
             .enableHttp2(true)
             .enableQuic(true)
-            .setThreadPriority(-1)
             .enableBrotli(true)
             .build()
     }
+```
+
+## 调度与超时
+
+`enqueue()` 默认最多并发 64 个请求，每个原始主机最多 16 个。可以通过 `setDispatcher()` 传入自定义调度器，调整 `Dispatcher.maxRequests` 和 `maxRequestsPerHost`。调度器按入队顺序扫描，跳过已满额的主机，回调返回后释放并发名额。`execute()` 在调用线程执行。
+
+`setCallTimeoutMillis()` 默认值为 `0L`，即不限总时长。总超时与 `call.timeout()` 设置的截止时间取较早者，覆盖排队、Cookie、重定向、上传和下载，直到正文读到 EOF 或关闭，暂停期间仍计时。`onResponse` 交付响应后，超时会在读取正文时抛出 `CronetTimeoutException`。
+
+`CronetClient.newBuilder()` 复制配置、拦截器列表和请求注解。派生客户端共享引擎，默认也共享调度器的并发限制和 `cancelAll()` 取消范围。需要独立调度时可调用 `setDispatcher()` 或 `setCallbackExecutorService()`，显式指定的调度器优先。
+
+在拦截器中，对 `withReadTimeout()` 或 `withWriteTimeout()` 返回的新链调用 `proceed()`，超时设置仅作用于本次调用及其重定向。传入 0 可关闭对应的空闲超时，Call 总截止时间仍然生效。
+
+```kotlin
+val client = CronetClient.Builder(cronetEngine).build()
+val transferClient = client.newBuilder().addInterceptor { chain ->
+    chain.withReadTimeout(15, TimeUnit.SECONDS)
+        .withWriteTimeout(30, TimeUnit.SECONDS)
+        .proceed(chain.request())
+}.build()
 ```
 
 ## GET
@@ -89,9 +111,36 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
         .build()
 
     // 同步方式发起网络请求
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 
 ```
+
+`response.header(name, defaultValue)` 返回最后一个匹配值，缺失时返回默认值（省略时为 `null`）。`response.headers(name)` 按顺序返回全部匹配值。两者都忽略名称大小写，并复用缓存的 `response.headers`。
+
+## Kotlin 协程
+
+可选的协程模块会传递引入核心库和 kotlinx-coroutines-core。应用仍需按上文提供 Cronet 实现。
+
+```kotlin
+implementation("io.github.limuyang2:okcronet-coroutines:2.0.0")
+```
+
+```kotlin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okcronet.CronetClient
+import okcronet.coroutines.executeAsync
+import okcronet.http.Request
+
+suspend fun fetch(client: CronetClient, request: Request): String? =
+    client.newCall(request).executeAsync().use { response ->
+        withContext(Dispatchers.IO) { response.body?.string() }
+    }
+```
+
+每个 Call 只能执行一次。`executeAsync()` 通过 `enqueue()` 发起请求，非 2xx 响应也会正常返回。等待期间取消协程会取消 Call 并关闭尚未交付的响应体，请求超时会抛出 `CronetTimeoutException`。返回后由调用方持有响应，请在 I/O 调度器上执行阻塞读取，并用 `use` 关闭响应。
 
 ## POST
 ```kotlin
@@ -108,8 +157,80 @@ Google 官方提供的包不是最新的，如你想使用与`chromium`同步的
         .build()
 
     // 同步方式发起网络请求
-    cronetClient.newCall(request).execute()
+    cronetClient.newCall(request).execute().use { response ->
+        println(response.body?.string())
+    }
 ```
+
+`FormBody` 的 `name(index)` 和 `value(index)` 按 UTF-8 解码百分号转义，并将 `+` 视为空格。`FormBody.Builder(charset)` 的字符集只用于编码。需要原始编码内容时使用 `encodedName(index)` 和 `encodedValue(index)`。
+
+## 下载进度与短暂停
+
+在 I/O 线程执行下载。便捷监听器在 Android 主线程回调，默认按 100 ms 合并中间事件，`downloadProgress(null)` 可移除监听。
+
+```kotlin
+val request = Request.Builder()
+    .url("https://example.com/file.bin")
+    .downloadProgress { downloadedBytes, totalBytes ->
+        println("$downloadedBytes / $totalBytes")
+    }
+    .build()
+
+cronetClient.newCall(request).execute().use { response ->
+    check(response.isSuccessful)
+    file.outputStream().use { output ->
+        checkNotNull(response.body).byteStream().copyTo(output)
+    }
+}
+```
+
+详细回调使用 `downloadProgress(executor, 100L) { call, event -> ... }`。进度按已交给 Okio 的正文计数，包含预取和 `peekBody()` 拉入缓存的数据。透明解压或总长度未知时，`totalBytes` 为 -1。读到 EOF 后 `bodyComplete` 为 true。提前关闭会取消待投递的进度。
+
+在 `use` 内取得 `response.downloadControl`，可从其他线程调用 `pause()` 和 `resume()`。暂停期间阻塞的读取会等待恢复，已缓存的数据仍可消费，最多一块在途数据可能继续到达。暂停挂起空闲读取计时，显式 deadline 继续生效。`call.cancel()` 和 `cronetClient.cancelAll()` 可终止暂停中的请求。
+
+`receivedBytes` 表示 Cronet 已返回的正文字节，`deliveredBytes` 表示交给 Okio 的字节。跨请求续传应以实际同步到文件的偏移为准，按资源校验器和 `Content-Range` 校验 206 后再追加。当前提供同一响应的短时暂停与恢复，持久化检查点由文件任务管理。
+
+## 上传进度
+
+在 Request 上注册监听器。便捷回调在 Android 主线程执行，中间进度默认按 100 ms 合并。总长度未知时，`totalBytes` 为 `-1`。
+
+```kotlin
+import okcronet.http.Request
+import okcronet.http.RequestBody.Companion.toRequestBody
+
+val request = Request.Builder()
+    .url("https://example.com/upload")
+    .post(file.toRequestBody())
+    .uploadProgress { uploadedBytes, totalBytes ->
+        println("$uploadedBytes / $totalBytes")
+    }
+    .build()
+```
+
+详细回调支持指定执行器和毫秒间隔，事件包含上传轮次。示例中的 `body` 是 RequestBody，`executor` 是 Java Executor。
+
+```java
+Request request = new Request.Builder()
+    .url("https://example.com/upload")
+    .post(body)
+    .uploadProgress(executor, 100L, (call, event) -> {
+        System.out.println(event.getAttempt() + " " + event.getUploadedBytes()
+                + "/" + event.getTotalBytes() + " complete=" + event.getBodyComplete());
+    })
+    .build();
+```
+
+进度按已提供给 Cronet 的请求体字节统计，包含 Multipart 的头部和边界。服务端处理结果以 HTTP 响应为准。每次成功回退后轮次加一，字节数从零重新累计。空请求体完成时为 0/0。间隔设为 0 可提高通知频率，监听器繁忙时仍会合并中间值。使用 `uploadProgress(null)` 移除监听。
+
+## 请求体所有权与重传
+
+上传期间请保持文件和字节数组内容稳定。对于最多消费一次的数据源，覆写 `RequestBody.isOneShot()` 返回 `true`。拦截器应跳过预读，每次调用（含克隆）都要使用新的请求体。零长度上传可能跳过 `writeTo()`。Multipart 中任一 Part 声明一次性，整个请求体就具有该标记。
+
+`ForwardingRequestBody` 公开 `delegate`（Java 调用 `delegate()`），默认转发一次性标记、类型、长度和写入操作。转换改变字节数时应覆写 `length()`，长度未知时返回 `-1L`。上传时包装体按自定义流处理，以执行包装器的 `writeTo()`。
+
+传入 `ParcelFileDescriptor` 后由上传方负责关闭，覆盖多层包装和嵌套 Part。每次调用应提供新描述符。普通文件从起点读取。自行创建上传 Provider 时，即使从未读取也要关闭它。
+
+同一次上传中，307、308 能否重传由 Reader 决定。直接传入的普通文件描述符可以回退。顶层一次性流（含包装后的描述符）、大于 1 MiB 或长度未知的自定义流仅在首读前可回退。其他不超过 1 MiB 的定长自定义流会缓存回放。Multipart 中的自定义 Part 共享 64 KiB 回放缓存，超出后使用临时文件，上传关闭时释放占用。
 
 # 混淆
 你需要增加 cronet 的混淆规则。如果你是用 Google 官方提供的版本，则会自动包含。

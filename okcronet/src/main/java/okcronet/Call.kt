@@ -63,7 +63,8 @@ interface Call : Cloneable {
     fun execute(): Response
 
     /**
-     * Schedules the request to be executed at some point in the future.
+     * Schedules this request with the client's [Dispatcher]. The slot is held until the
+     * callback returns. After onResponse, timeouts surface when reading the body.
      *
      * @throws IllegalStateException when the call has already been executed.
      */
@@ -80,16 +81,13 @@ interface Call : Cloneable {
      */
     val isExecuted: Boolean
 
-    /**
-     * 是否已经取消请求
-     */
+    /** True after explicit cancellation or expiration of the call timeout or deadline. */
     val isCanceled: Boolean
 
     /**
-     * Returns a timeout that spans the entire call: resolving DNS, connecting, writing the request
-     * body, server processing, and reading the response body. If the call requires redirects or
-     * retries all must complete within one timeout period.
-     *
+     * Configure before execute or enqueue. The earlier of the timeout and explicit deadline
+     * covers queueing through response body EOF or close, including pauses. By default only
+     * individual reads and writes have time limits. Expiration raises [CronetTimeoutException].
      */
     fun timeout(): Timeout
 

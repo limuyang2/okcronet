@@ -83,13 +83,14 @@ class MediaType private constructor(
     override fun hashCode() = mediaType.hashCode()
 
     companion object {
-        private const val TOKEN = "([a-zA-Z0-9-!#$%&'*+.^_`{|}~]+)"
-        private const val QUOTED = "\"([^\"]*)\""
+        private const val TOKEN = "([!#$%&'*+.^_`|~0-9A-Za-z-]+)"
+        private const val QUOTED = """"((?:[\x20-\x7e&&[^"\\]]|\\[\x20-\x7e])*+)""""
+        private val QUOTED_PAIR = Regex("""\\(.)""")
         private val TYPE_SUBTYPE = Pattern.compile("$TOKEN/$TOKEN")
-        private val PARAMETER = Pattern.compile(";\\s*(?:$TOKEN=(?:$TOKEN|$QUOTED))?")
+        private val PARAMETER = Pattern.compile(";[ \t]*(?:$TOKEN=(?:$TOKEN|$QUOTED))?")
 
         /**
-         * Returns a media type for this string.
+         * Parses HTTP tokens and printable ASCII quoted strings, unescaping quoted pairs.
          *
          * @throws IllegalArgumentException if this is not a well-formed media type.
          */
@@ -117,12 +118,10 @@ class MediaType private constructor(
 
                 val token = parameter.group(2)
                 val value = when {
-                    token == null -> {
-                        // Value is "double-quoted". That's valid and our regex group already strips the quotes.
-                        parameter.group(3)
-                    }
-                    token.startsWith("'") && token.endsWith("'") && token.length > 2 -> {
-                        // If the token is 'single-quoted' it's invalid! But we're lenient and strip the quotes.
+                    token == null -> parameter.group(3)!!.replace(QUOTED_PAIR, "$1")
+                    token.startsWith("'") && token.endsWith("'") && token.length > 2 &&
+                        !name.equals("boundary", ignoreCase = true) -> {
+                        // Apostrophes in a multipart boundary are literal wire bytes.
                         token.substring(1, token.length - 1)
                     }
                     else -> token

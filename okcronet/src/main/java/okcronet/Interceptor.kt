@@ -26,6 +26,7 @@ package okcronet
 import okcronet.http.Request
 import okcronet.http.Response
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * @author 李沐阳
@@ -36,7 +37,10 @@ fun interface Interceptor {
     @Throws(IOException::class)
     fun intercept(chain: Chain): Response
 
-
+    /**
+     * Timeout overrides apply to the returned chain and leave the call deadline in force.
+     * Use zero to disable a limit or a positive duration that converts to at least one millisecond.
+     */
     interface Chain {
         fun request(): Request
 
@@ -45,5 +49,18 @@ fun interface Interceptor {
 
         fun call(): Call
 
+        /** Current cookie, response header and idle body read timeout, or zero for no limit. */
+        fun readTimeoutMillis(): Long = throw UnsupportedOperationException("readTimeoutMillis")
+
+        /** Current upload idle timeout, or zero for no limit. */
+        fun writeTimeoutMillis(): Long = throw UnsupportedOperationException("writeTimeoutMillis")
+
+        /** Returns a chain with a new read timeout for downstream calls to [proceed]. */
+        fun withReadTimeout(timeout: Long, unit: TimeUnit): Chain =
+            throw UnsupportedOperationException("withReadTimeout")
+
+        /** Returns a chain with a new write timeout for downstream calls to [proceed]. */
+        fun withWriteTimeout(timeout: Long, unit: TimeUnit): Chain =
+            throw UnsupportedOperationException("withWriteTimeout")
     }
 }

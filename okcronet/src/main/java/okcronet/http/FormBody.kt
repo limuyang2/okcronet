@@ -24,6 +24,7 @@
 package okcronet.http
 
 import okcronet.http.HttpUrl.Companion.canonicalize
+import okcronet.http.HttpUrl.Companion.percentDecode
 import okcronet.http.MediaType.Companion.toMediaType
 import okio.Buffer
 import okio.BufferedSink
@@ -44,50 +45,37 @@ class FormBody internal constructor(
     val size: Int
         get() = encodedNames.size
 
-    private var contentLength = -1L
-
-    fun encodedName(index: Int) = encodedNames[index]
-
-    fun name(index: Int) = encodedName(index)
-
-    fun encodedValue(index: Int) = encodedValues[index]
-
-    fun value(index: Int) = encodedValue(index)
-
-    override fun contentType(): MediaType = CONTENT_TYPE
-
-    override fun length(): Long {
-        if (contentLength == -1L) {
-            contentLength = writeOrCountBytes(null)
-        }
-        return contentLength
-    }
-
-    override fun writeTo(sink: BufferedSink) {
-        writeOrCountBytes(sink)
-    }
-
-    private fun writeOrCountBytes(sink: BufferedSink?): Long {
-        val countBytes = sink == null
-
-        var byteCount = 0L
-        val buffer: Buffer = if (countBytes) Buffer() else sink!!.buffer
-
+    internal val encodedBytes by lazy {
+        val buffer = Buffer()
         for (i in encodedNames.indices) {
             if (i > 0) buffer.writeByte('&'.code)
             buffer.writeUtf8(encodedNames[i])
             buffer.writeByte('='.code)
             buffer.writeUtf8(encodedValues[i])
         }
-
-        if (countBytes) {
-            byteCount = buffer.size
-            buffer.clear()
-        }
-
-        return byteCount
+        buffer.readByteString()
     }
 
+    fun encodedName(index: Int) = encodedNames[index]
+
+    fun name(index: Int) = encodedName(index).percentDecode(plusIsSpace = true)
+
+    fun encodedValue(index: Int) = encodedValues[index]
+
+    fun value(index: Int) = encodedValue(index).percentDecode(plusIsSpace = true)
+
+    override fun contentType(): MediaType = CONTENT_TYPE
+
+    override fun length(): Long = encodedBytes.size.toLong()
+
+    override fun writeTo(sink: BufferedSink) {
+        sink.write(encodedBytes)
+    }
+
+    /**
+     * [charset] controls encoding only. [name] and [value] always decode as UTF-8.
+     * Use [encodedName] and [encodedValue] for the original encoded strings.
+     */
     class Builder @JvmOverloads constructor(private val charset: Charset? = null) {
         private val names = mutableListOf<String>()
         private val values = mutableListOf<String>()
@@ -120,7 +108,7 @@ class FormBody internal constructor(
             )
         }
 
-        fun build(): FormBody = FormBody(names, values)
+        fun build(): FormBody = FormBody(names.toList(), values.toList())
     }
 
     companion object {

@@ -33,6 +33,9 @@ import okio.Buffer
 import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.encodeUtf8
+import okio.ForwardingSink
+import okio.Sink
+import okio.buffer
 import java.io.IOException
 import java.util.Collections
 import java.util.UUID
@@ -48,8 +51,15 @@ class MultipartBody internal constructor(
     val parts: List<Part>
 ) : RequestBody() {
 
-    private val boundary: String
-        get() = boundaryByteString.utf8()
+    val boundary: String get() = boundaryByteString.utf8()
+    val size: Int get() = parts.size
+
+    fun part(index: Int): Part = parts[index]
+
+    init {
+        checkBoundary(boundary)
+        checkType(type)
+    }
 
     private val contentType: MediaType = "$type; boundary=$boundary".toMediaType()
 
@@ -57,30 +67,45 @@ class MultipartBody internal constructor(
 
     override fun contentType(): MediaType = contentType
 
+    override fun isOneShot(): Boolean = parts.any { it.body.isOneShot() }
+
     override fun length(): Long {
-        if (contentLength == -1L) {
-            contentLength = writeOrCountBytes(null)
+        if (contentLength != -1L) return contentLength
+        val framing = Buffer()
+        var bodyBytes = 0L
+        writeParts(framing) { _, length ->
+            if (length == -1L) {
+                framing.clear()
+                return -1L
+            }
+            if (length < 0 || length > Long.MAX_VALUE - bodyBytes) {
+                throw IOException("Invalid multipart length")
+            }
+            bodyBytes += length
         }
+        if (framing.size > Long.MAX_VALUE - bodyBytes) throw IOException("Multipart too large")
+        contentLength = bodyBytes + framing.size
+        framing.clear()
         return contentLength
     }
 
     override fun writeTo(sink: BufferedSink) {
-        writeOrCountBytes(sink)
+        writeParts(sink) { body, _ ->
+            NoCloseSink(sink).buffer().use(body::writeTo)
+        }
     }
 
+    private class NoCloseSink(sink: Sink) : ForwardingSink(sink) {
+        override fun close() = Unit
+    }
+
+    // Use the same wire format for counting, writing to Okio, and preparing a Cronet upload.
     @Throws(IOException::class)
-    private fun writeOrCountBytes(bufferedSink: BufferedSink?): Long {
-        val countBytes = bufferedSink == null
-
-        var sink = bufferedSink
-        var byteCount = 0L
-
-        var byteCountBuffer: Buffer? = null
-        if (countBytes) {
-            byteCountBuffer = Buffer()
-            sink = byteCountBuffer
-        }
-
+    @JvmSynthetic
+    internal inline fun writeParts(
+        sink: BufferedSink,
+        writePart: (RequestBody, Long) -> Unit
+    ) {
         for (element in parts) {
             val headers = element.headers
             val body = element.body
@@ -110,20 +135,10 @@ class MultipartBody internal constructor(
                 sink.writeUtf8("Content-Length: ")
                     .writeDecimalLong(contentLength)
                     .write(CRLF)
-            } else if (countBytes) {
-                // We can't measure the body's size without the sizes of its components.
-                byteCountBuffer!!.clear()
-                return -1L
             }
 
             sink.write(CRLF)
-
-            if (countBytes) {
-                byteCount += contentLength
-            } else {
-                body.writeTo(sink)
-            }
-
+            writePart(body, contentLength)
             sink.write(CRLF)
         }
 
@@ -131,26 +146,24 @@ class MultipartBody internal constructor(
         sink.write(boundaryByteString)
         sink.write(DASHDASH)
         sink.write(CRLF)
-
-        if (countBytes) {
-            byteCount += byteCountBuffer!!.size
-            byteCountBuffer.clear()
-        }
-
-        return byteCount
     }
 
+    /** [boundary] must be 1 to 70 ASCII letters, digits or characters from `'+_.-`. */
     class Builder @JvmOverloads constructor(boundary: String = UUID.randomUUID().toString()) {
+        init {
+            checkBoundary(boundary)
+        }
+
         private val boundary: ByteString = boundary.encodeUtf8()
         private var type = MIXED
         private val parts = mutableListOf<Part>()
 
         /**
          * Set the MIME type. Expected values for `type` are [MIXED] (the default), [ALTERNATIVE],
-         * [DIGEST], [PARALLEL] and [FORM].
+         * [DIGEST], [PARALLEL] and [FORM]. The builder supplies the boundary parameter.
          */
         fun setType(type: MediaType) = apply {
-            require(type.type == "multipart") { "multipart != $type" }
+            checkType(type)
             this.type = type
         }
 
@@ -177,7 +190,7 @@ class MultipartBody internal constructor(
         /** Assemble the specified parts into a request body. */
         fun build(): MultipartBody {
             check(parts.isNotEmpty()) { "Multipart body must have at least one part." }
-            return MultipartBody(boundary, type, Collections.unmodifiableList(parts))
+            return MultipartBody(boundary, type, Collections.unmodifiableList(parts.toList()))
         }
     }
 
@@ -224,6 +237,17 @@ class MultipartBody internal constructor(
     }
 
     companion object {
+        private val BOUNDARY = Regex("[A-Za-z0-9'+_.-]{1,70}")
+
+        private fun checkBoundary(boundary: String) {
+            require(BOUNDARY.matches(boundary)) { "Invalid multipart boundary" }
+        }
+
+        private fun checkType(type: MediaType) {
+            require(type.type == "multipart") { "multipart != $type" }
+            require(type.parameter("boundary") == null) { "Unexpected boundary in $type" }
+        }
+
         /**
          * The "mixed" subtype of "multipart" is intended for use when the body parts are independent
          * and need to be bundled in a particular order. Any "multipart" subtypes that an implementation
