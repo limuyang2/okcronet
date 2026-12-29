@@ -24,7 +24,6 @@
 package okcronet.upload
 
 import okcronet.CronetTimeoutException
-import okcronet.http.FileDescriptorRequestBody
 import okcronet.http.RequestBody
 import okio.Buffer
 import okio.ForwardingSink
@@ -132,7 +131,7 @@ internal class PipeUploadReader(
         closed = true
         pipe.cancel()
         writer?.cancel(true)
-        if (body is FileDescriptorRequestBody) body.descriptor.close()
+        UploadReaderFactory.closeDescriptors(body)
     }
 
     private companion object {

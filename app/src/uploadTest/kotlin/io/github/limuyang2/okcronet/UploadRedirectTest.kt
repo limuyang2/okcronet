@@ -3,12 +3,18 @@ package io.github.limuyang2.okcronet
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import okcronet.Call
 import okcronet.Callback
 import okcronet.CronetClient
 import okcronet.UploadProgress
+import okcronet.coroutines.executeAsync
 import okcronet.http.Cookie
 import okcronet.http.CookieJar
+import okcronet.http.ForwardingRequestBody
 import okcronet.http.HttpUrl
 import okcronet.http.HttpUrl.Companion.toHttpUrl
 import okcronet.http.MultipartBody
@@ -153,6 +159,7 @@ class UploadRedirectTest {
                         .setType(MultipartBody.FORM)
                         .addFormDataPart("first", file.name, file.toRequestBody())
                         .addFormDataPart("second", "item", object : RequestBody() {
+                            override fun isOneShot() = true
                             override fun length() = if (chunked) -1L else bytes.size.toLong()
                             override fun contentType() = null
                             override fun writeTo(sink: BufferedSink) {
@@ -195,6 +202,40 @@ class UploadRedirectTest {
             assertTrue(round.all { it.totalBytes == body.length() })
             assertEquals(expected.size.toLong(), round.last().uploadedBytes)
             assertTrue(round.last().bodyComplete)
+        }
+    }
+
+    @Test
+    fun cancelExecuteAsyncStopsWrappedPipeAndReleasesDescriptor() = runBlocking {
+        val (reader, writer) = ParcelFileDescriptor.createPipe()
+        val fd = reader.fileDescriptor
+        val started = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val body = object : ForwardingRequestBody(reader.toRequestBody()) {
+            override fun writeTo(sink: BufferedSink) {
+                started.countDown()
+                try {
+                    super.writeTo(sink)
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        val request = Request.Builder().url(url).post(body).build()
+        val call = client.newBuilder().setWriteTimeoutMillis(0).build().newCall(request)
+        writer.use {
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                call.executeAsync().use { error("unexpected response") }
+            }
+            try {
+                assertTrue(started.await(3, TimeUnit.SECONDS))
+                job.cancelAndJoin()
+                assertTrue(call.isCanceled)
+                assertTrue(stopped.await(3, TimeUnit.SECONDS))
+                assertFalse(fd.valid())
+            } finally {
+                call.cancel()
+            }
         }
     }
 

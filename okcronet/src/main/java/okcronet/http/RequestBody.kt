@@ -26,6 +26,7 @@ package okcronet.http
 import android.os.ParcelFileDescriptor
 import okcronet.http.MediaType.Companion.toMediaTypeOrNull
 import okio.*
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.nio.charset.Charset
@@ -44,6 +45,13 @@ abstract class RequestBody {
 
     @Throws(IOException::class)
     abstract fun writeTo(sink: BufferedSink)
+
+    /**
+     * True if this body is intended to be consumed at most once. Do not pre-read it or
+     * reuse it across calls. Within one upload the reader decides whether it can replay
+     * the bytes. A zero-length upload may skip [writeTo] entirely.
+     */
+    open fun isOneShot(): Boolean = false
 
     companion object {
 
@@ -122,12 +130,34 @@ internal class FileDescriptorRequestBody(
     val descriptor: ParcelFileDescriptor,
     private val contentType: MediaType?
 ) : RequestBody() {
+    private val lock = Any()
+    private var owner: Closeable? = descriptor
+
     override fun contentType() = contentType
 
     override fun length() = descriptor.statSize
 
+    override fun isOneShot(): Boolean = true
+
     override fun writeTo(sink: BufferedSink) {
-        ParcelFileDescriptor.AutoCloseInputStream(descriptor).source().use { sink.writeAll(it) }
+        val seekable = length() >= 0L
+        val input = synchronized(lock) {
+            if (owner !== descriptor) throw IOException("Descriptor already consumed")
+            ParcelFileDescriptor.AutoCloseInputStream(descriptor).also {
+                // Closing the channel first avoids re-entering AutoCloseInputStream.close().
+                owner = if (seekable) it.channel else it
+            }
+        }
+        Closeable { closeDescriptor() }.use {
+            if (seekable) input.channel.position(0L)
+            sink.writeAll(input.source())
+        }
+    }
+
+    internal fun closeDescriptor() {
+        // Cancellation must be able to close the stream while a pipe read is blocked.
+        val resource = synchronized(lock) { owner.also { owner = null } }
+        resource?.close()
     }
 }
 

@@ -33,6 +33,9 @@ import okio.Buffer
 import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.encodeUtf8
+import okio.ForwardingSink
+import okio.Sink
+import okio.buffer
 import java.io.IOException
 import java.util.Collections
 import java.util.UUID
@@ -64,6 +67,8 @@ class MultipartBody internal constructor(
 
     override fun contentType(): MediaType = contentType
 
+    override fun isOneShot(): Boolean = parts.any { it.body.isOneShot() }
+
     override fun length(): Long {
         if (contentLength != -1L) return contentLength
         val framing = Buffer()
@@ -85,7 +90,13 @@ class MultipartBody internal constructor(
     }
 
     override fun writeTo(sink: BufferedSink) {
-        writeParts(sink) { body, _ -> body.writeTo(sink) }
+        writeParts(sink) { body, _ ->
+            NoCloseSink(sink).buffer().use(body::writeTo)
+        }
+    }
+
+    private class NoCloseSink(sink: Sink) : ForwardingSink(sink) {
+        override fun close() = Unit
     }
 
     // Use the same wire format for counting, writing to Okio, and preparing a Cronet upload.

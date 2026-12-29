@@ -92,12 +92,16 @@ internal interface UploadReader : Closeable {
 | 普通可定位 PFD | File | 由上传方接管，回退到文件起点。检查首次读取前关闭、空文件和不可定位描述符 |
 | 管道 PFD | Pipe | 未知长度。顶层按一次性流处理，作为 Part 时套用共享回放策略 |
 | 任意大小的 `MultipartBody` | Multipart | 统一分段。通过同一工厂递归选择子 Reader，只有根 Provider 向 Cronet 回调 |
-| 自定义 Body，定长 1 字节至 1 MiB | Pipe + 内存回放 | 受控执行一次 `writeTo()`，保留原有小请求重传能力 |
-| 自定义 Body，大于 1 MiB 或长度未知 | Pipe | 顶层流式供数。Multipart 中按需叠加 Replay |
-| 显式长度为 0 的 Body | 空读取路径 | 保留方法、Content-Type 和长度。若拥有文件或 PFD，依旧执行打开校验和资源清理 |
+| 顶层自定义 Body，定长 1 字节至 1 MiB 且 `isOneShot() == false` | Pipe + 内存回放 | 受控执行一次 `writeTo()`，保留小请求重传能力 |
+| 顶层非空自定义 Body，声明一次性、大于 1 MiB 或长度未知 | Pipe | 首读前可以回退，开始消费后回退失败 |
+| 自定义 Body 长度为 0 | Memory | 跳过 `writeTo()`，保留 0/0 进度和回退能力。关闭时递归释放包装体持有的 PFD |
 | 无 Body | 跳过上传创建 | 保留原请求方法和原有头部处理，进度监听保持静默 |
 
-只有准备好的纯内存数据采用直接执行。文件、分段组合、阻塞读取与用户代码由上传执行器处理。对现有匿名 `RequestBody` 包装器遵循其 `writeTo()`，以保留转换、签名或统计等业务行为。内置进度注册保留原始 Body 类型。
+`RequestBody.isOneShot()` 默认返回 `false`。返回 `true` 表示来源最多消费一次，拦截器应跳过预读，跨 Call 需提供新来源。所有 PFD 均标记一次性，Multipart 将任一 Part 的标记传给上层。同一次上传中的 307、308 由 Reader 的 `rewind()` 决定，普通 PFD 和带回放存储的 Part 仍可重传。303 转为 GET 时释放原上传。
+
+`ForwardingRequestBody` 公开 `delegate` 并转发请求体契约。工厂先尝试直读，再识别 Multipart、零长度和其他自定义流。包装体按自定义流选型，以保留转换、签名或统计等业务行为。改变字节数时应同步覆写 `length()`。
+
+只有准备好的纯内存数据采用直接执行。文件、分段组合、阻塞读取与用户代码由上传执行器处理。内置进度注册保留原始 Body 类型。
 
 ## 3. 数据、回退和资源契约
 
@@ -116,7 +120,8 @@ internal interface UploadReader : Closeable {
 - 普通文件 Part 的预算按根请求分配，所有嵌套 Multipart 共用。初始方案按文件数量选择策略。数量在预算内时保留已打开通道。超过 8 个时，前 7 个按需打开后保留，后续文件共用第 8 个槽位，读完即释放。回退时先释放占用顺序槽的通道，后续按原顺序重开并校验。独立统计回放临时文件的描述符。
 - 顺序读取槽首次打开文件时记录已打开描述符的设备号、inode 和长度。重开后在同一个已打开描述符上通过 `Os.fstat` 验证，再读取该描述符。身份变化、长度变化、路径消失或无法确认身份时立即失败。延迟到 read 才发现时走 `onReadError`。Android 测试覆盖真实文件替换，JVM 使用可控文件身份或保持通道的路径。
 - 首次打开是路径绑定时点。持有通道可以跨原子替换继续读取 A。设备号与 inode 用于识别重开后的文件，原地等长改写仍可能改变内容。需要严格字节快照的业务应在上传期间冻结输入。重放存储中的一次性前缀按已记录字节重发。
-- 调用方把描述符交给上传方后，该资源只有一个关闭责任方。上传方在创建 Provider 时登记整棵 Body 树所持有的 PFD。Reader 尚未创建通道时关闭原 PFD，通道已创建时通过其所属流关闭。创建 Reader 树时处理异常回滚，覆盖尚未访问的嵌套 Part。调用方传入的 PFD 已经打开，和库按路径新开的文件预算分别统计。
+- 普通 PFD 直读时由 FileUploadReader 独占。包装体写入时，普通文件先定位到起点，管道和 socket 顺序读取。锁内交接原 PFD、活动流或通道的关闭权，锁外执行读写和关闭。取消可以唤醒阻塞读，正常写完和取消并发时只关闭一次。
+- 预取消、排队超时、执行器拒绝、构造失败和未读关闭均递归遍历 `ForwardingRequestBody.delegate` 与嵌套 Multipart，释放未访问的 PFD。传入的 PFD 和库按路径新开的文件预算分别统计。
 - 同一个原始 PFD 供一次消费，Provider 存续期间可以按能力 rewind。克隆 Call 或构造第二个 Provider 时，一次性资源由调用方提供新实例。状态冲突应给出确定错误。
 
 ### 3.3 Okio Pipe 与回放
@@ -124,7 +129,7 @@ internal interface UploadReader : Closeable {
 - 生产者与读取任务分别运行。读取端使用现有上传 I/O 执行器，写线程复用独立执行器。保留 Pipe 的背压和显式 flush 后的小块交付。连续读取当前可用的多个 Okio Segment。空闲等待与用户代码执行期间释放状态锁。
 - 写超时计量等待下一批数据或生产者结束信号的时长。沿用客户端和扩展各自的配置，0 表示无限等待。超时后记录根因、取消 Pipe、请求中断生产任务并唤醒读取端。测试对中断无响应的用户代码时，验收读取端能退出且迟到写入被拒绝，待用户代码自行退出后核对资源。
 - 小型定长自定义 Body 首次读取时通过受控 Pipe 生产，最多保留声明长度的字节。写入完成且校验成功后从内存发出。提前终止、超长、取消和写超时都废弃缓存。保证多次重传只调用一次业务 `writeTo()`。
-- 大型或未知长度的顶层自定义流开始读取前允许空回退，开始消费后直接报告不支持回退。用户包装的 Body 可能是一次性来源，类型工厂只使用可见契约。
+- 显式一次性顶层自定义流跳过小请求缓存。Multipart 直接写入 Okio 时为每个 Part 单独缓冲，用 `NoCloseSink` 隔离提前关闭，保留 flush 和尾块。Pipe 仍等待整个 `writeTo()` 成功返回才发布 EOF。
 - Multipart 的自定义 Part 及管道共用一个按需创建的 ReplayStore。每个 Part 保存全局起点、已记录长度和本轮游标。中途回退先读已记录前缀，再接回同一生产者。只追加新消费的字节。跨 Part、跨缓存阈值反复回退时校验偏移。
 - 记录数据累计超过 64 KiB 后迁移到单个临时文件。先解除目录关联再写入。回放使用带位置的读取，保留尾部追加位置。创建、迁移、读写或存储空间不足时按 I/O 错误终止并释放资源。容量评估按所有需记录 Part 的总字节量计算。
 
@@ -270,6 +275,8 @@ val request = Request.Builder()
 
 | 测试组 | 关键输入与断言 |
 | --- | --- |
+| [UploadReaderFactoryTest](../okcronet/src/test/java/okcronet/upload/UploadReaderFactoryTest.kt) | 显式一次性与默认语义分别覆盖 0、1、1 MiB、1 MiB + 1、未知长度。验证包装转换、长度校验、写入异常和跨 64 KiB 的部分回放 |
+| [ExecuteAsyncTest](../okcronet-coroutines/src/test/java/okcronet/coroutines/ExecuteAsyncTest.kt) | 独立模块通过 `enqueue()` 等待响应，覆盖预取消、排队取消、超时、迟到回调和恢复调度前取消。未交付的响应体由取消回调关闭，返回后由调用方关闭 |
 | [UploadDataProviderTest](../app/src/test/java/io/github/limuyang2/okcronet/UploadDataProviderTest.kt) | 长度 0、1、8191、8192、8193、64 KiB ± 1、1 MiB ± 1、跨 2 GiB 的模拟累计。检查非零 position、受限 limit、切片、中文、不同字符集、输入稳定、短读与 EOF |
 | 文件与重传 | 在首读前、部分读取后、完整读取后、连续两次 rewind 验证。分别覆盖文件缺失、截断、增长、A 原子替换成等长 B。保留通道应读 A，已释放通道应拒绝身份变化 |
 | Multipart 与 Replay | 固定 boundary 的独立报文样本、嵌套、空 Part、头部转义、混合来源、未知总长度。先在缓存内回退，再跨阈值回退，再读完整体。验证 `writeTo()` 次数、回放偏移和临时文件清理 |
@@ -281,14 +288,14 @@ val request = Request.Builder()
 **兼容性与执行命令**
 
 ```bash
-./gradlew :okcronet:assembleDebug :okcronet:assembleRelease :app:assembleDebug
+./gradlew :okcronet:assembleDebug :okcronet:assembleRelease :okcronet-coroutines:assembleDebug :okcronet-coroutines:assembleRelease :app:assembleDebug
 ./gradlew :app:testDebugUnitTest --tests '*Upload*Test' --rerun
-./gradlew :app:testDebugUnitTest --rerun :okcronet:testDebugUnitTest --rerun
+./gradlew :app:testDebugUnitTest --rerun :okcronet:testDebugUnitTest --rerun :okcronet-coroutines:testDebugUnitTest --rerun
 ./gradlew :app:connectedDebugAndroidTest -PuploadLoopbackTests=true --rerun
-./gradlew :okcronet:lintDebug :app:lintDebug
+./gradlew :okcronet:lintDebug :okcronet-coroutines:lintDebug :app:lintDebug
 ```
 
-- 使用 JDK 17，库编译 SDK 34、示例 37，库最低 API 21、示例最低 API 24。核对 API 21 至 23 时使用兼容宿主或相应静态检查，单独列出覆盖情况。
+- 使用 JDK 21，库编译 SDK 34、示例 37，库最低 API 21、示例最低 API 24。核对 API 21 至 23 时使用兼容宿主或相应静态检查，单独列出覆盖情况。
 - 默认 Gradle 测试使用工程的 500.1.0。另用隔离的测试运行时单独装载 `cronet-api:119.6045.31` 的类运行同一批 JVM 用例，检查实际类来源及重复依赖。设备测试使用匹配版本的运行时，分开记录 API 测试与完整内核结果。
 - 通过测试 XML 核对具体套件、运行数、跳过数和错误数。既有 15 + 3 个上传用例为起点，示例测试单列。核对 Lint 相对基线的新增项。
 - 比较两个 Release AAR 的公开类、构造器、字段、泛型签名、JVM 名称、扩展函数所在类、Kotlin 元数据和默认参数桥接。用基线编译过的消费端运行新版，并对 Kotlin、Java 样例重新编译。

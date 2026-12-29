@@ -6,6 +6,7 @@ import okcronet.download.FakeRequest
 import okcronet.download.Info
 import okcronet.download.TestEngine
 import okcronet.executeOrEnqueue
+import okcronet.http.ForwardingRequestBody
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody
@@ -31,7 +32,7 @@ class CallUploadTest {
     private val builder = Request.Builder().url("https://example.com/").header("Cookie", "id=1")
 
     @Test
-    fun postReplaysOneShotBodyAndProgressUntil303DropsTheUpload() {
+    fun postReplaysBufferedBodyAndProgressUntil303DropsTheUpload() {
         val writes = AtomicInteger()
         val body = object : RequestBody() {
             override fun contentType() = null
@@ -78,6 +79,83 @@ class CallUploadTest {
         CronetClient.Builder(engine).build().newCall(request).execute().use { assertEquals(200, it.code) }
         assertEquals(1, writes.get())
         assertEquals(listOf(1, 2, 3), completed.get(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun managedRedirectsOnlyReplayOneShotStreamsBeforeFirstReadAndDropThemOn303() {
+        for (code in listOf(307, 308, 303)) {
+            for (readFirst in listOf(false, true)) {
+                for (async in listOf(false, true)) {
+                    checkOneShotRedirect(code, readFirst, async)
+                }
+            }
+        }
+    }
+
+    private fun checkOneShotRedirect(code: Int, readFirst: Boolean, async: Boolean) {
+        val writes = AtomicInteger()
+        val body = object : ForwardingRequestBody("abc".toRequestBody()) {
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) {
+                writes.incrementAndGet()
+                super.writeTo(sink)
+            }
+        }
+        var hops = 0
+        val engine = TestEngine { callback ->
+            val first = ++hops == 1
+            val provider = upload
+            val drop = !first && code == 303
+            assertEquals(if (drop) "GET" else "POST", method)
+            assertEquals(drop, provider == null)
+            val status = if (first) code else 200
+            object : FakeRequest(callback, byteArrayOf(), Info(status = status, address = url)) {
+                override fun start() {
+                    if (provider != null && (!first || readFirst)) {
+                        val target = ByteBuffer.allocate(if (first) 1 else 3)
+                        val sink = Sink()
+                        provider.read(sink, target)
+                        assertNull(sink.error)
+                        assertEquals(if (first) "a" else "abc", String(target.array()))
+                    }
+                    provider?.close()
+                    if (first) callback.onRedirectReceived(this, info, "/next")
+                    else callback.onResponseStarted(this, info)
+                }
+            }
+        }
+        val call = CronetClient.Builder(engine).build().newCall(builder.post(body).build())
+        if (readFirst && code != 303) {
+            val error = assertThrows(IOException::class.java) { call.executeOrEnqueue(async) }
+            assertEquals("Cannot replay an unbuffered request body", error.message)
+            assertEquals(1, hops)
+        } else {
+            call.executeOrEnqueue(async).use { assertEquals(200, it.code) }
+            assertEquals(2, hops)
+        }
+        assertEquals(if (!readFirst && code == 303) 0 else 1, writes.get())
+    }
+
+    @Test
+    fun nativeRewindReportsOneErrorAfterOneShotRead() {
+        val body = object : ForwardingRequestBody("abc".toRequestBody()) {
+            override fun isOneShot() = true
+        }
+        val results = mutableListOf<Exception?>()
+        val sink = object : Sink() {
+            override fun onRewindSucceeded() { results += null }
+            override fun onRewindError(exception: Exception) { results += exception }
+        }
+        UploadReaderFactory.create(body, 1000).use { provider ->
+            provider.rewind(sink)
+            provider.read(sink, ByteBuffer.allocate(1))
+            assertNull(sink.error)
+            provider.rewind(sink)
+            assertEquals(2, results.size)
+            assertNull(results.first())
+            assertTrue(results.last() is IOException)
+            assertThrows(IOException::class.java) { provider.length }
+        }
     }
 
     @Test
@@ -291,6 +369,7 @@ class CallUploadTest {
         val release = CountDownLatch(1)
         val redirect = CountDownLatch(1)
         val body = object : RequestBody() {
+            override fun isOneShot() = true
             override fun contentType() = null
             override fun length() = 1L
             override fun writeTo(sink: BufferedSink) {
@@ -396,11 +475,11 @@ class CallUploadTest {
         assertEquals(1, closes.get())
     }
 
-    private class Sink : UploadDataSink() {
+    private open class Sink : UploadDataSink() {
         var error: Exception? = null
         override fun onReadError(exception: Exception) { error = exception }
         override fun onReadSucceeded(finalChunk: Boolean) = Unit
-        override fun onRewindError(exception: Exception) = throw AssertionError(exception)
+        override fun onRewindError(exception: Exception) { throw AssertionError(exception) }
         override fun onRewindSucceeded() = Unit
     }
 }

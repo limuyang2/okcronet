@@ -28,6 +28,7 @@ import okcronet.http.ByteStringRequestBody
 import okcronet.http.FileDescriptorRequestBody
 import okcronet.http.FileRequestBody
 import okcronet.http.FormBody
+import okcronet.http.ForwardingRequestBody
 import okcronet.http.MultipartBody
 import okcronet.http.RequestBody
 import java.io.IOException
@@ -52,10 +53,10 @@ internal object UploadReaderFactory {
             }
             return directReader(body, length) ?: when {
                 body is MultipartBody -> MultipartUploadReader(body, length, writeTimeoutMillis)
-                length == 0L -> MemoryUploadReader(ByteBuffer.allocate(0))
+                length == 0L -> emptyReader(body)
                 else -> {
                     val pipe = PipeUploadReader(body, length, writeTimeoutMillis)
-                    if (length in 1..SMALL_BODY_LIMIT) BufferedUploadReader(pipe) else pipe
+                    if (length in 1..SMALL_BODY_LIMIT && !body.isOneShot()) BufferedUploadReader(pipe) else pipe
                 }
             }
         } catch (failure: Throwable) {
@@ -66,13 +67,18 @@ internal object UploadReaderFactory {
         }
     }
 
+    fun emptyReader(body: RequestBody) = MemoryUploadReader(ByteBuffer.allocate(0)) {
+        closeDescriptors(body)
+    }
+
     fun closeDescriptors(body: RequestBody, failure: Throwable? = null) {
         when (body) {
             is FileDescriptorRequestBody -> try {
-                body.descriptor.close()
+                body.closeDescriptor()
             } catch (e: IOException) {
-                failure?.addSuppressed(e)
+                if (failure !== e) failure?.addSuppressed(e)
             }
+            is ForwardingRequestBody -> closeDescriptors(body.delegate, failure)
             is MultipartBody -> body.parts.forEach { closeDescriptors(it.body, failure) }
         }
     }

@@ -112,6 +112,29 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 `response.header(name, defaultValue)` returns the last matching value or the default (`null` if omitted). `response.headers(name)` returns all matching values in order. Both lookups ignore case and use the cached `response.headers`.
 
+## Kotlin coroutines
+
+The optional module includes the core library and kotlinx-coroutines-core. Supply a Cronet implementation as above.
+
+```kotlin
+implementation("io.github.limuyang2:okcronet-coroutines:1.1.0")
+```
+
+```kotlin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okcronet.CronetClient
+import okcronet.coroutines.executeAsync
+import okcronet.http.Request
+
+suspend fun fetch(client: CronetClient, request: Request): String? =
+    client.newCall(request).executeAsync().use { response ->
+        withContext(Dispatchers.IO) { response.body?.string() }
+    }
+```
+
+Each call executes once. `executeAsync()` uses `enqueue()` and returns HTTP error responses too. Canceling the coroutine while waiting cancels the call and closes any undelivered body. A request timeout propagates as `CronetTimeoutException`. After return, the caller owns the response. Keep blocking reads on an I/O dispatcher and close the response with `use`.
+
 ## POST
 ```kotlin
     // Create CronetClient
@@ -192,7 +215,15 @@ Request request = new Request.Builder()
 
 Progress counts bytes provided to Cronet, including multipart framing. Check the HTTP response for server success. Each successful rewind starts a new attempt from zero. An empty body completes at 0/0. Set the interval to 0 to request frequent updates. A busy listener may skip intermediate values. Call `uploadProgress(null)` to remove the listener.
 
-Keep files and byte arrays stable until the call finishes. Passing a ParcelFileDescriptor transfers ownership to the upload. Large or unknown-length custom streams at the top level are one-shot after reading starts. Custom multipart parts share a 64 KiB replay buffer and spill to a temporary file above that limit. Closing the provider releases the replay storage.
+## Request body ownership and replay
+
+Keep files and byte arrays stable until the call finishes. Override `RequestBody.isOneShot()` to return `true` for a source that can be consumed at most once. Skip pre-reading it in interceptors and supply a fresh body for each call, including clones. A zero-length upload can skip `writeTo()`. A multipart body inherits this flag from any one-shot part.
+
+`ForwardingRequestBody` exposes its `delegate` (`delegate()` in Java) and forwards the flag, type, length and writes. Override `length()` if a transformation changes the byte count, using `-1L` for an unknown length. The upload runs a wrapper as a custom stream so its `writeTo()` overrides take effect.
+
+Passing a `ParcelFileDescriptor` transfers ownership to the upload, including through wrappers and nested parts. Supply a fresh descriptor for each call. Regular files start at byte zero. If you create an upload provider directly, close it even when no reads occur.
+
+Within a single upload, the reader decides whether a 307 or 308 can replay the data. A bare regular descriptor can rewind. A top-level one-shot stream (including a wrapped descriptor), a custom stream over 1 MiB or one of unknown length can rewind only before reading starts. Other fixed-length custom streams up to 1 MiB are buffered. Custom multipart parts share 64 KiB of replay memory and spill to a temporary file, released when the upload closes.
 
 # Proguard
 You need to add obfuscation rules for `cronet`. If you are using the version officially provided by Google, it will be included automatically.

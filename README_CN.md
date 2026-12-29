@@ -119,6 +119,29 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 
 `response.header(name, defaultValue)` 返回最后一个匹配值，缺失时返回默认值（省略时为 `null`）。`response.headers(name)` 按顺序返回全部匹配值。两者都忽略名称大小写，并复用缓存的 `response.headers`。
 
+## Kotlin 协程
+
+可选的协程模块会传递引入核心库和 kotlinx-coroutines-core。应用仍需按上文提供 Cronet 实现。
+
+```kotlin
+implementation("io.github.limuyang2:okcronet-coroutines:1.1.0")
+```
+
+```kotlin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okcronet.CronetClient
+import okcronet.coroutines.executeAsync
+import okcronet.http.Request
+
+suspend fun fetch(client: CronetClient, request: Request): String? =
+    client.newCall(request).executeAsync().use { response ->
+        withContext(Dispatchers.IO) { response.body?.string() }
+    }
+```
+
+每个 Call 只能执行一次。`executeAsync()` 通过 `enqueue()` 发起请求，非 2xx 响应也会正常返回。等待期间取消协程会取消 Call 并关闭尚未交付的响应体，请求超时会抛出 `CronetTimeoutException`。返回后由调用方持有响应，请在 I/O 调度器上执行阻塞读取，并用 `use` 关闭响应。
+
 ## POST
 ```kotlin
     // 创建 CronetClient
@@ -199,7 +222,15 @@ Request request = new Request.Builder()
 
 进度按已提供给 Cronet 的请求体字节统计，包含 Multipart 的头部和边界。服务端处理结果以 HTTP 响应为准。每次成功回退后轮次加一，字节数从零重新累计。空请求体完成时为 0/0。间隔设为 0 可提高通知频率，监听器繁忙时仍会合并中间值。使用 `uploadProgress(null)` 移除监听。
 
-上传期间请保持文件和字节数组内容稳定。传入的 ParcelFileDescriptor 由上传方负责关闭。顶层大型或未知长度的自定义流开始消费后只能使用一次。Multipart 中的自定义 Part 共享 64 KiB 回放缓存，超出后使用临时文件，关闭 Provider 时释放占用。
+## 请求体所有权与重传
+
+上传期间请保持文件和字节数组内容稳定。对于最多消费一次的数据源，覆写 `RequestBody.isOneShot()` 返回 `true`。拦截器应跳过预读，每次调用（含克隆）都要使用新的请求体。零长度上传可能跳过 `writeTo()`。Multipart 中任一 Part 声明一次性，整个请求体就具有该标记。
+
+`ForwardingRequestBody` 公开 `delegate`（Java 调用 `delegate()`），默认转发一次性标记、类型、长度和写入操作。转换改变字节数时应覆写 `length()`，长度未知时返回 `-1L`。上传时包装体按自定义流处理，以执行包装器的 `writeTo()`。
+
+传入 `ParcelFileDescriptor` 后由上传方负责关闭，覆盖多层包装和嵌套 Part。每次调用应提供新描述符。普通文件从起点读取。自行创建上传 Provider 时，即使从未读取也要关闭它。
+
+同一次上传中，307、308 能否重传由 Reader 决定。直接传入的普通文件描述符可以回退。顶层一次性流（含包装后的描述符）、大于 1 MiB 或长度未知的自定义流仅在首读前可回退。其他不超过 1 MiB 的定长自定义流会缓存回放。Multipart 中的自定义 Part 共享 64 KiB 回放缓存，超出后使用临时文件，上传关闭时释放占用。
 
 # 混淆
 你需要增加 cronet 的混淆规则。如果你是用 Google 官方提供的版本，则会自动包含。

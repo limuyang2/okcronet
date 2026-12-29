@@ -3,7 +3,10 @@ package okcronet.upload
 import okcronet.Call
 import okcronet.Callback
 import okcronet.UploadProgress
+import okcronet.http.ForwardingRequestBody
 import okcronet.http.Request
+import okcronet.http.RequestBody
+import okio.BufferedSink
 import okio.Timeout
 import org.chromium.net.UploadDataSink
 import org.junit.Assert.assertEquals
@@ -102,7 +105,11 @@ class UploadProgressTest {
 
     @Test
     fun emptyBody_completesOnceAndRejectsUnexpectedRead() {
-        val provider = ReaderUploadDataProvider(MemoryUploadReader(ByteBuffer.allocate(0)))
+        val body = object : ForwardingRequestBody(RequestBody.EMPTY) {
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) = error("unexpected write")
+        }
+        val provider = UploadReaderFactory.create(body, 1000)
         provider.observe(dispatcher)
         provider.use {
             assertEquals(0L, it.length)
@@ -111,8 +118,13 @@ class UploadProgressTest {
             assertEquals(0L, it.length)
             deliver()
             assertEquals(0L, events.single().uploadedBytes)
+            assertEquals(0L, events.single().totalBytes)
             assertTrue(events.single().bodyComplete)
             val sink = ResultSink()
+            it.rewind(sink)
+            deliver()
+            assertEquals(2, events.last().attempt)
+            assertTrue(events.last().bodyComplete)
             it.read(sink, ByteBuffer.allocateDirect(8))
             assertEquals(1, sink.failures)
             assertEquals(0, sink.successes)

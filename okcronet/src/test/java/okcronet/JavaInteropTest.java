@@ -3,20 +3,49 @@ package okcronet;
 import okcronet.download.FakeRequest;
 import okcronet.download.Info;
 import okcronet.download.TestEngine;
+import okcronet.http.ForwardingRequestBody;
+import okcronet.http.MediaType;
 import okcronet.http.Request;
+import okcronet.http.RequestBody;
 import okcronet.http.Response;
+import okio.Buffer;
+import okio.BufferedSink;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 
 public class JavaInteropTest {
     private final TestEngine engine = new TestEngine((builder, callback) ->
             new FakeRequest(callback, new byte[0], new Info(), 1));
+
+    @Test
+    public void legacyBodyAndCheckedForwardingOverrides() throws IOException {
+        RequestBody legacy = new RequestBody() {
+            @Override public MediaType contentType() { return null; }
+            @Override public long length() { return 1; }
+            @Override public void writeTo(BufferedSink sink) throws IOException { sink.writeByte(42); }
+        };
+        ForwardingRequestBody wrapper = new ForwardingRequestBody(legacy) {
+            @Override public long length() throws IOException { return delegate().length() + 1; }
+            @Override public void writeTo(BufferedSink sink) throws IOException {
+                super.writeTo(sink);
+                sink.writeByte(43);
+            }
+        };
+        assertFalse(legacy.isOneShot());
+        assertSame(legacy, wrapper.delegate());
+        assertEquals(2, wrapper.length());
+        Buffer buffer = new Buffer();
+        wrapper.writeTo(buffer);
+        assertEquals("*+", buffer.readUtf8());
+    }
 
     @Test
     public void builtListsAreImmutableSnapshotsAndNullInterceptorsFailAtBuild() {

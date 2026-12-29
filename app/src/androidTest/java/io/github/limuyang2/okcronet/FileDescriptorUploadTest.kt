@@ -2,13 +2,20 @@ package io.github.limuyang2.okcronet
 
 import android.os.ParcelFileDescriptor
 import android.system.Os
+import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import okcronet.Call
 import okcronet.Callback
 import okcronet.CronetClient
 import okcronet.CronetTimeoutException
 import okcronet.Dispatcher
+import okcronet.coroutines.executeAsync
+import okcronet.http.ForwardingRequestBody
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody
@@ -16,6 +23,7 @@ import okcronet.http.RequestBody.Companion.toRequestBody
 import okcronet.http.Response
 import okcronet.http.toUploadDataProvider
 import okio.Buffer
+import okio.BufferedSink
 import org.chromium.net.CronetEngine
 import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
@@ -34,10 +42,182 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class FileDescriptorUploadTest {
     private enum class Stop { CANCEL, TIMEOUT, REJECT }
+
+    private fun nested(part: RequestBody): RequestBody {
+        val inner = MultipartBody.Builder("inner").addFormDataPart("data", null, part).build()
+        val outer = MultipartBody.Builder("outer")
+            .addFormDataPart("nested", null, ForwardingRequestBody(inner)).build()
+        return ForwardingRequestBody(outer)
+    }
+
+    private fun checkClosed(descriptor: ParcelFileDescriptor, test: (RequestBody) -> Unit) {
+        descriptor.use {
+            val fd = descriptor.fileDescriptor
+            val closes = AtomicInteger()
+            val counted = object : ParcelFileDescriptor(descriptor) {
+                override fun close() {
+                    closes.incrementAndGet()
+                    super.close()
+                }
+            }
+            val body = counted.toRequestBody()
+            assertTrue(body.isOneShot())
+            test(body)
+            assertFalse(fd.valid())
+            assertEquals(1, closes.get())
+        }
+    }
+
+    private fun forEachDescriptor(test: (RequestBody, ByteArray) -> Unit) {
+        val bytes = byteArrayOf(1, 2, 3, 4)
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val file = File.createTempFile("wrapped", ".bin", cache)
+        try {
+            checkClosed(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)) { test(it, byteArrayOf()) }
+            file.writeBytes(bytes)
+            val regular = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            Os.lseek(regular.fileDescriptor, 2, OsConstants.SEEK_SET)
+            checkClosed(regular) { test(it, bytes) }
+        } finally {
+            file.delete()
+        }
+        for (socket in listOf(false, true)) {
+            val (reader, writer) = if (socket) ParcelFileDescriptor.createSocketPair()
+            else ParcelFileDescriptor.createPipe()
+            ParcelFileDescriptor.AutoCloseOutputStream(writer).use { it.write(bytes) }
+            checkClosed(reader) { test(it, bytes) }
+        }
+    }
+
+    @Test
+    fun wrappedDescriptorsReadFromStartAndCloseExactlyOnce() {
+        for (multipart in listOf(false, true)) {
+            forEachDescriptor { body, bytes ->
+                val length = body.length()
+                val writes = AtomicInteger()
+                val wrapper = object : ForwardingRequestBody(body) {
+                    override fun writeTo(sink: BufferedSink) {
+                        writes.incrementAndGet()
+                        super.writeTo(sink)
+                    }
+                }
+                val upload = if (multipart) nested(ForwardingRequestBody(wrapper)) else wrapper
+                assertTrue(upload.isOneShot())
+                val expected = if (multipart) {
+                    val data = object : ForwardingRequestBody(bytes.toRequestBody()) {
+                        override fun length() = length
+                    }
+                    Buffer().also(nested(data)::writeTo).readByteArray()
+                } else bytes
+                upload.toUploadDataProvider().use { provider ->
+                    provider.rewind(TestSink())
+                    assertArrayEquals(expected, provider.readAll())
+                    if (provider.length == 0L) provider.rewind(TestSink())
+                }
+                assertEquals(if (multipart || bytes.isNotEmpty()) 1 else 0, writes.get())
+            }
+        }
+    }
+
+    @Test
+    fun wrappedDescriptorsCloseBeforeReadOnEmptyUploadAndOnConstructionFailure() {
+        forEachDescriptor { body, _ ->
+            nested(ForwardingRequestBody(body)).toUploadDataProvider().close()
+        }
+        for (multipart in listOf(false, true)) {
+            forEachDescriptor { body, _ ->
+                val empty = object : ForwardingRequestBody(nested(body)) {
+                    override fun length() = 0L
+                    override fun writeTo(sink: BufferedSink) = error("unexpected write")
+                }
+                val upload = if (multipart) {
+                    MultipartBody.Builder().addPart(MultipartBody.Part.create(empty)).build()
+                } else empty
+                upload.toUploadDataProvider().use {
+                    assertEquals(upload.length(), it.length)
+                    assertEquals(it.length, it.readAll().size.toLong())
+                    it.rewind(TestSink())
+                }
+            }
+        }
+        forEachDescriptor { body, _ ->
+            val broken = object : ForwardingRequestBody(nested(body)) {
+                override fun length(): Long = throw IOException("length")
+            }
+            assertThrows(IOException::class.java) { broken.toUploadDataProvider() }
+        }
+    }
+
+    @Test
+    fun preCanceledCoroutineReleasesUnopenedDescriptors() = runBlocking {
+        val engine = CronetEngine.Builder(InstrumentationRegistry.getInstrumentation().targetContext).build()
+        try {
+            val client = CronetClient.Builder(engine).build()
+            forEachDescriptor { body, _ ->
+                val call = client.newCall(Request.Builder().url("https://example.com/").post(nested(body)).build())
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    cancel()
+                    call.executeAsync()
+                }
+                assertFalse(call.isExecuted)
+                assertTrue(call.isCanceled)
+            }
+        } finally {
+            engine.shutdown()
+        }
+    }
+
+    @Test
+    fun blockedPipeStopsOnCancellationTimeoutAndConcurrentEof() {
+        checkBlockedPipe(timeout = 0)
+        checkBlockedPipe(timeout = 500)
+        checkBlockedPipe(timeout = 0, raceEof = true)
+    }
+
+    private fun checkBlockedPipe(timeout: Long, raceEof: Boolean = false) {
+        val (reader, writer) = ParcelFileDescriptor.createPipe()
+        ParcelFileDescriptor.AutoCloseOutputStream(writer).use { output ->
+            checkClosed(reader) { body ->
+                val stopped = CountDownLatch(1)
+                val wrapped = object : ForwardingRequestBody(ForwardingRequestBody(body)) {
+                    override fun writeTo(sink: BufferedSink) {
+                        try {
+                            super.writeTo(sink)
+                        } finally {
+                            stopped.countDown()
+                        }
+                    }
+                }
+                wrapped.toUploadDataProvider(timeout).use { provider ->
+                    // Deliver a full segment so the writer is already reading the descriptor.
+                    val sent = CompletableFuture.runAsync { output.write(ByteArray(8192)) }
+                    val block = ByteBuffer.allocateDirect(8192)
+                    CompletableFuture.runAsync { provider.read(TestSink(), block) }.get(2, TimeUnit.SECONDS)
+                    sent.get(2, TimeUnit.SECONDS)
+                    assertEquals(8192, block.position())
+                    val result = CompletableFuture<Exception?>()
+                    val sink = object : TestSink() {
+                        override fun onReadError(exception: Exception) { result.complete(exception) }
+                        override fun onReadSucceeded(finalChunk: Boolean) { result.complete(null) }
+                    }
+                    val read = CompletableFuture.runAsync { provider.read(sink, ByteBuffer.allocateDirect(1)) }
+                    val eof = if (raceEof) CompletableFuture.runAsync { output.close() } else null
+                    if (timeout == 0L) provider.close()
+                    read.get(2, TimeUnit.SECONDS)
+                    val error = result.get(2, TimeUnit.SECONDS)
+                    if (!raceEof) assertTrue(error is IOException)
+                    if (timeout > 0L) assertTrue(error is CronetTimeoutException)
+                    eof?.get(2, TimeUnit.SECONDS)
+                    assertTrue(stopped.await(2, TimeUnit.SECONDS))
+                }
+            }
+        }
+    }
 
     @Test
     fun queuedCancellationTimeoutAndRejectionReleaseUnopenedDescriptors() {
@@ -67,16 +247,9 @@ class FileDescriptorUploadTest {
                     blocker.get(2, TimeUnit.SECONDS)
                     assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS))
                 }
-                for (nested in listOf(false, true)) {
-                    val (reader, writer) = ParcelFileDescriptor.createPipe()
-                    writer.close()
-                    reader.use {
-                        val fd = reader.fileDescriptor
-                        val part = reader.toRequestBody()
-                        val body = if (nested) {
-                            val inner = MultipartBody.Builder().addFormDataPart("data", null, part).build()
-                            MultipartBody.Builder().addFormDataPart("nested", null, inner).build()
-                        } else part
+                for (multipart in listOf(false, true)) {
+                    forEachDescriptor { part, _ ->
+                        val body = if (multipart) nested(ForwardingRequestBody(part)) else part
                         val call = client.newCall(request.newBuilder().post(body).build())
                         if (stop == Stop.TIMEOUT) call.timeout().timeout(150, TimeUnit.MILLISECONDS)
                         val failure = enqueue(call)
@@ -87,7 +260,6 @@ class FileDescriptorUploadTest {
                             Stop.TIMEOUT -> assertTrue(error is CronetTimeoutException)
                             Stop.CANCEL -> assertEquals("Request canceled", error.message)
                         }
-                        assertFalse(fd.valid())
                     }
                 }
             }
@@ -130,7 +302,7 @@ class FileDescriptorUploadTest {
         val failure = object : RequestBody() {
             override fun contentType() = null
             override fun length(): Long = throw IOException("unknown source")
-            override fun writeTo(sink: okio.BufferedSink) = error("unexpected write")
+            override fun writeTo(sink: BufferedSink) = error("unexpected write")
         }
         val body = MultipartBody.Builder()
             .addFormDataPart("first", null, failure)
@@ -190,25 +362,13 @@ class FileDescriptorUploadTest {
             val body = outer.addFormDataPart("nested", null, nested.build()).build()
             val expected = Buffer().apply { body.writeTo(this) }.readByteArray()
             body.toUploadDataProvider().use { provider ->
-                fun readAll(): ByteArray {
-                    val result = Buffer()
-                    val buffer = ByteBuffer.allocateDirect(4096)
-                    while (result.size < provider.length) {
-                        buffer.clear()
-                        provider.read(TestSink(), buffer)
-                        assertTrue(buffer.position() > 0)
-                        buffer.flip()
-                        result.write(buffer)
-                    }
-                    return result.readByteArray()
-                }
-                assertArrayEquals(expected, readAll())
+                assertArrayEquals(expected, provider.readAll())
                 provider.rewind(TestSink())
-                assertArrayEquals(expected, readAll())
+                assertArrayEquals(expected, provider.readAll())
                 val replacement = File(dir, "replacement").apply { writeBytes(ByteArray(8192)) }
                 assertTrue(replacement.renameTo(paths.last()))
                 provider.rewind(TestSink())
-                val error = assertThrows(AssertionError::class.java) { readAll() }
+                val error = assertThrows(AssertionError::class.java) { provider.readAll() }
                 assertTrue(error.cause is IOException)
             }
         } finally {
@@ -237,10 +397,10 @@ class FileDescriptorUploadTest {
                 val partial = ByteBuffer.allocateDirect(32768)
                 provider.read(TestSink(), partial)
                 provider.rewind(TestSink())
-                val first = provider.readChunked()
+                val first = provider.readAll()
                 assertTrue(first.size > bytes.size)
                 provider.rewind(TestSink())
-                assertArrayEquals(first, provider.readChunked())
+                assertArrayEquals(first, provider.readAll())
             }
             assertFalse(fileFd.valid())
             assertFalse(pipeFd.valid())
@@ -249,17 +409,18 @@ class FileDescriptorUploadTest {
         }
     }
 
-    private fun UploadDataProvider.readChunked(): ByteArray {
+    private fun UploadDataProvider.readAll(): ByteArray {
         val output = Buffer()
         val buffer = ByteBuffer.allocateDirect(32768)
         val sink = TestSink()
-        do {
+        val expected = length
+        while (output.size != expected && !sink.finalChunk) {
             buffer.clear()
             read(sink, buffer)
             assertTrue(buffer.position() > 0 || sink.finalChunk)
             buffer.flip()
             output.write(buffer)
-        } while (!sink.finalChunk)
+        }
         return output.readByteArray()
     }
 
@@ -308,14 +469,14 @@ class FileDescriptorUploadTest {
         assertFalse(fd.valid())
     }
 
-    private class TestSink : UploadDataSink() {
+    private open class TestSink : UploadDataSink() {
         var finalChunk = false
 
         override fun onReadSucceeded(finalChunk: Boolean) {
             this.finalChunk = finalChunk
         }
 
-        override fun onReadError(exception: Exception) = throw AssertionError(exception)
+        override fun onReadError(exception: Exception) { throw AssertionError(exception) }
         override fun onRewindError(exception: Exception) = throw AssertionError(exception)
         override fun onRewindSucceeded() = Unit
     }

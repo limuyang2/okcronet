@@ -25,7 +25,10 @@ package okcronet.upload
 
 import java.nio.ByteBuffer
 
-internal class MemoryUploadReader(private val data: ByteBuffer) : UploadReader {
+internal class MemoryUploadReader(
+    private val data: ByteBuffer,
+    private val onClose: (() -> Unit)? = null
+) : UploadReader {
     override val contentLength = data.remaining().toLong()
 
     override fun read(target: ByteBuffer): Int {
@@ -45,5 +48,7 @@ internal class MemoryUploadReader(private val data: ByteBuffer) : UploadReader {
         data.position(0)
     }
 
-    override fun close() = Unit
+    override fun close() {
+        onClose?.invoke()
+    }
 }

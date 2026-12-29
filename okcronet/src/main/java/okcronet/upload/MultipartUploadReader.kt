@@ -79,8 +79,10 @@ internal class MultipartUploadReader(
                 drainFraming(framing)
                 if (body is FileRequestBody) fileIndex++
                 val releaseAtEof = fileCount > MAX_OPEN_FILES && fileIndex >= MAX_OPEN_FILES
-                parts += UploadReaderFactory.directReader(body, length, releaseAtEof)
-                    ?: ReplayUploadReader(PipeUploadReader(body, length, writeTimeoutMillis), replay)
+                parts += UploadReaderFactory.directReader(body, length, releaseAtEof) ?: when (length) {
+                    0L -> UploadReaderFactory.emptyReader(body)
+                    else -> ReplayUploadReader(PipeUploadReader(body, length, writeTimeoutMillis), replay)
+                }
             }
         }
     }

@@ -2,18 +2,93 @@ package okcronet.http
 
 import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody.Part
+import okcronet.http.RequestBody.Companion.toRequestBody
 import okcronet.upload.UploadReaderFactory
 import okio.Buffer
+import okio.BufferedSink
 import okio.ByteString.Companion.encodeUtf8
+import okio.buffer
+import okio.sink
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 
 class RequestBodyTest {
+    @Test
+    fun oneShotPropagatesThroughNestedPartsAndDelegates() {
+        val reusable = listOf(
+            RequestBody.EMPTY, RequestBody.EMPTY_REQUEST_BODY, "text".toRequestBody(),
+            byteArrayOf(1).toRequestBody(), "bytes".encodeUtf8().toRequestBody(),
+            FormBody.Builder().add("x", "1").build(), File("path").toRequestBody()
+        )
+        val parts = MultipartBody.Builder()
+        for (body in reusable) {
+            assertFalse(body.isOneShot())
+            parts.addPart(Part.create(ForwardingRequestBody(body)))
+        }
+        assertFalse(parts.build().isOneShot())
+
+        val once = object : ForwardingRequestBody("a".toRequestBody("text/plain".toMediaType())) {
+            override fun isOneShot() = true
+        }
+        val wrapper = ForwardingRequestBody(once)
+        assertSame(once, wrapper.delegate)
+        assertSame(once.contentType(), wrapper.contentType())
+        assertEquals("ForwardingRequestBody($once)", wrapper.toString())
+        val nested = parts.addPart(Part.create(ForwardingRequestBody(wrapper))).build()
+        val outer = MultipartBody.Builder().addPart(Part.create(ForwardingRequestBody(nested))).build()
+        assertTrue(ForwardingRequestBody(outer).isOneShot())
+    }
+
+    @Test
+    fun closingAndFlushingPartSinksPreservesFramingAndLeavesOuterSinkOpen() {
+        val output = Buffer()
+        val outer = output.outputStream().sink().buffer()
+        val part = object : ForwardingRequestBody("abcdef".toRequestBody()) {
+            override fun writeTo(sink: BufferedSink) {
+                sink.writeUtf8("abc").flush()
+                assertTrue(output.clone().readUtf8().endsWith("abc"))
+                sink.writeUtf8("def")
+                sink.close()
+            }
+        }
+        fun multipart(first: RequestBody): MultipartBody {
+            val inner = MultipartBody.Builder("inner").addPart(Part.create(first))
+                .addFormDataPart("small", "tail").build()
+            return MultipartBody.Builder("outer").addPart(Part.create(inner))
+                .addFormDataPart("last", "end").build()
+        }
+        val expected = Buffer().also(multipart(part.delegate)::writeTo).writeUtf8("next")
+        multipart(part).writeTo(outer)
+        outer.writeUtf8("next").close()
+        assertEquals(expected, output)
+    }
+
+    @Test
+    fun failureAfterPartClosePropagatesAndOuterSinkRemainsWritable() {
+        val failure = IOException("part failed")
+        val part = object : ForwardingRequestBody("x".toRequestBody()) {
+            override fun writeTo(sink: BufferedSink) {
+                super.writeTo(sink)
+                sink.close()
+                throw failure
+            }
+        }
+        val body = MultipartBody.Builder().addPart(Part.create(part)).build()
+        val output = Buffer()
+        val outer = output.outputStream().sink().buffer()
+        assertSame(failure, assertThrows(IOException::class.java) { body.writeTo(outer) })
+        outer.writeUtf8("next").close()
+        assertTrue(output.readUtf8().endsWith("xnext"))
+    }
+
     @Test
     fun formDecodesSpacesPlusAndPercentEscapesWithoutChangingWireBytes() {
         val form = FormBody.Builder().add("中 +", "文 %")
