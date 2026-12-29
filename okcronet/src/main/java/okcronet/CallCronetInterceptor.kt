@@ -23,15 +23,29 @@
  */
 package okcronet
 
-import okcronet.http.Cookie
+import okcronet.http.CookieJar
+import okcronet.http.Headers
+import okcronet.http.PublicSuffixDatabase
 import okcronet.http.Request
 import okcronet.http.Response
+import okcronet.http.cookieHeader
+import okcronet.upload.CallUpload
 import okcronet.upload.ReaderUploadDataProvider
 import okcronet.upload.UploadProgressConfig
 import okcronet.upload.UploadProgressDispatcher
 import okcronet.upload.UploadReaderFactory
 import org.chromium.net.UrlRequest
+import org.chromium.net.UrlResponseInfo
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ProtocolException
+import java.util.Collections
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.atomic.AtomicReference
 
 
@@ -40,13 +54,16 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     @Volatile
     var urlRequest: UrlRequest? = null
 
-    private val activeUpload = AtomicReference<ReaderUploadDataProvider?>()
+    private val jar = client.cookieJar?.takeUnless { it === CookieJar.NO_COOKIES }
+    private val activeUpload = AtomicReference<CallUpload?>()
+    private val pendingTask = AtomicReference<FutureTask<*>?>()
     private val downloads = mutableSetOf<SourceCallback>()
     private var progressConfig: UploadProgressConfig? = null
     @Volatile
     private var progress: UploadProgressDispatcher? = null
 
     internal fun cancel() {
+        pendingTask.get()?.cancel(true)
         activeUpload.get()?.cancel()
         progress?.cancel()
         val pending = synchronized(downloads) { downloads.toList() }
@@ -54,16 +71,113 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-
-        val upload = request.body?.let { body ->
-            val expectedLength = request.header("Content-Length")?.toLongOrNull() ?: -1L
-            UploadReaderFactory.create(body, client.writeTimeoutMillis, expectedLength)
-        }
-        val callback = ResponseCallback(
-            request, client.readTimeoutMillis, client.cookieJar, client.isFollowRedirect
-        )
         val call = chain.call()
+        val original = chain.request()
+        val upload = original.body?.let { body ->
+            val length = original.header("Content-Length")?.toLongOrNull() ?: -1L
+            val config = original.tag(UploadProgressConfig::class)
+            if (config !== progressConfig) {
+                progressConfig = config
+                progress = config?.let { UploadProgressDispatcher(call, it) }
+            }
+            CallUpload(UploadReaderFactory.open(body, client.writeTimeoutMillis, length)).also {
+                it.onClosed = { activeUpload.compareAndSet(it, null) }
+            }
+        }
+        activeUpload.set(upload)
+        return try {
+            execute(call, original, upload)
+        } catch (failure: Throwable) {
+            if (call.isCanceled) {
+                upload?.cancel()
+            } else {
+                upload?.closeAfterFailure(failure)
+            }
+            throw failure
+        }
+    }
+
+    private fun execute(call: Call, original: Request, upload: CallUpload?): Response {
+        val managed = client.isFollowRedirect && (jar != null || original.header("Cookie") != null ||
+            original.header("Authorization") != null || original.header("Proxy-Authorization") != null)
+        var request = original
+        val redirects = mutableListOf<String>()
+        var received = 0L
+        while (true) {
+            val headers = requestHeaders(call, request)
+            val callback = ResponseCallback(original, client.readTimeoutMillis, jar, client.isFollowRedirect)
+            callback.managedRedirects = managed
+            callback.requestMethod = request.method
+            val provider = if (request.body != null) upload?.provider() else null
+            val response = executeHop(call, request, headers, callback, provider)
+            val location = callback.redirectLocation
+            if (location == null) {
+                upload?.transferToFinalHop()
+                if (redirects.isEmpty()) return response
+                val info = RedirectInfo(response.urlResponseInfo, redirects, received)
+                return response.newBuilder().urlResponseInfo(info).build()
+            }
+            provider?.close()
+            response.use {
+                if (redirects.size >= 20) throw ProtocolException("Too many redirects")
+                redirects += it.url
+                received += it.receivedByteCount
+                request = request.redirect(it.code, location)
+            }
+            if (provider != null && upload != null) {
+                if (request.body == null) {
+                    upload.close()
+                } else {
+                    upload.rewind()
+                }
+            }
+        }
+    }
+
+    private fun requestHeaders(call: Call, request: Request): Headers {
+        val store = jar ?: return request.headers
+        return await(call, cookieReads) {
+            val loaded = store.load(request.url)
+            val now = System.currentTimeMillis()
+            val cookies = loaded.filter {
+                it.expiresAt > now && it.matches(request.url) &&
+                    (it.hostOnly || PublicSuffixDatabase.get().getEffectiveTldPlusOne(it.domain) != null)
+            }
+            if (cookies.isEmpty()) request.headers
+            else request.headers.newBuilder().set("Cookie", cookieHeader(cookies)).build()
+        }
+    }
+
+    private fun <T> await(call: Call, executor: Executor, block: () -> T): T {
+        val task = FutureTask(block)
+        pendingTask.set(task)
+        try {
+            if (call.isCanceled) throw IOException("Request canceled")
+            executor.execute(task)
+            return task.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("Request interrupted").apply { initCause(e) }
+        } catch (e: ExecutionException) {
+            throw (e.cause as? IOException ?: IOException("Request preparation failed", e.cause))
+        } catch (e: CancellationException) {
+            throw IOException("Request canceled", e)
+        } catch (e: RejectedExecutionException) {
+            throw IOException("Request preparation rejected", e)
+        } finally {
+            pendingTask.compareAndSet(task, null)
+            task.cancel(true)
+            if (task.isCancelled && executor is ThreadPoolExecutor) executor.remove(task)
+        }
+    }
+
+    private fun executeHop(
+        call: Call,
+        request: Request,
+        headers: Headers,
+        callback: ResponseCallback,
+        upload: ReaderUploadDataProvider?
+    ): Response {
         if (call.timeout().hasDeadline()) callback.deadlineNanos = call.timeout().deadlineNanoTime()
         callback.progress = request.tag(DownloadProgressConfig::class)?.dispatcher(call)
         callback.onBodyEnd = {
@@ -73,44 +187,39 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         client.dispatcher.track(callback, call)
         synchronized(downloads) { downloads.add(callback) }
         try {
+            if (call.isCanceled) throw IOException("Request canceled")
+            val urlRequestBuilder = newRequestBuilder(request, callback, headers)
             if (upload != null) {
                 upload.onBodySupplied = callback.waitForUpload()
-                upload.onClosed = { activeUpload.compareAndSet(upload, null) }
-                activeUpload.set(upload)
-            }
-            if (chain.call().isCanceled) throw IOException("This request is canceled")
-            val urlRequestBuilder = newRequestBuilder(request, callback)
-            if (upload != null) {
-                val config = request.tag(UploadProgressConfig::class)
-                if (config !== progressConfig) {
-                    progressConfig = config
-                    progress = config?.let { UploadProgressDispatcher(chain.call(), it) }
-                }
                 progress?.let(upload::observe)
                 urlRequestBuilder.setUploadDataProvider(upload, upload.executor)
             }
             val activeRequest = urlRequestBuilder.build()
             callback.bind(activeRequest)
             urlRequest = activeRequest
-            if (chain.call().isCanceled) throw IOException("This request is canceled")
+            if (call.isCanceled) throw IOException("Request canceled")
             activeRequest.start()
             // Cronet ignores cancellation before start(). Cover a concurrent cancel().
-            if (chain.call().isCanceled) {
+            if (call.isCanceled) {
                 activeRequest.cancel()
             } else {
                 upload?.onRequestStarted()
             }
-            return callback.response
+            val response = callback.response
+            if (call.isCanceled) throw IOException("Request canceled")
+            return response
         } catch (failure: Throwable) {
-            // Cronet may defer provider.close() until read() returns. Wake a pending
-            // pipe read even when the producer has no timeout and hasn't written yet.
             callback.abort(failure as? IOException ?: IOException(failure))
             upload?.closeAfterFailure(failure)
             throw failure
         }
     }
 
-    private fun newRequestBuilder(request: Request, callback: ResponseCallback): UrlRequest.Builder {
+    private fun newRequestBuilder(
+        request: Request,
+        callback: ResponseCallback,
+        headers: Headers
+    ): UrlRequest.Builder {
         val urlRequestBuilder: UrlRequest.Builder = client.cronetEngine.newUrlRequestBuilder(
             request.url.toString(),
             callback,
@@ -133,29 +242,29 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             urlRequestBuilder.disableCache()
         }
 
-        var headers = request.headers
-
-        // 添加 cookie
-        client.cookieJar?.let {
-            // 设置 cookie
-            val cookies: List<Cookie> = it.load(request.url)
-            if (cookies.isNotEmpty()) {
-                val stringBuilder = StringBuilder()
-                for (cookie in cookies) {
-                    stringBuilder.append(cookie.toString()).append(";")
-                }
-                if (stringBuilder.isNotEmpty()) {
-                    headers = headers.newBuilder().add("Cookie", stringBuilder.toString()).build()
-                }
-            }
-        }
-
-        // 最后设置给 Cronet UrlRequest
-        val s = headers.size
-        for (i in 0 until s) {
+        for (i in 0 until headers.size) {
             urlRequestBuilder.addHeader(headers.name(i), headers.value(i))
         }
 
         return urlRequestBuilder
     }
+}
+
+private class RedirectInfo(
+    private val final: UrlResponseInfo,
+    redirects: List<String>,
+    private val priorBytes: Long
+) : UrlResponseInfo() {
+    private val chain = Collections.unmodifiableList(redirects + final.urlChain)
+
+    override fun getUrlChain() = chain
+    override fun getReceivedByteCount() = priorBytes + final.receivedByteCount
+    override fun getUrl() = final.url
+    override fun getHttpStatusCode() = final.httpStatusCode
+    override fun getHttpStatusText() = final.httpStatusText
+    override fun getAllHeaders() = final.allHeaders
+    override fun getAllHeadersAsList() = final.allHeadersAsList
+    override fun wasCached() = final.wasCached()
+    override fun getNegotiatedProtocol() = final.negotiatedProtocol
+    override fun getProxyServer() = final.proxyServer
 }

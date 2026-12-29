@@ -42,10 +42,12 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.logging.Logger
 
 /** Adapts a Cronet request to a single-consumer Okio source. */
 open class SourceCallback(
@@ -60,16 +62,18 @@ open class SourceCallback(
         require(readTimeoutMillis >= 0)
     }
 
-    private val bodyFuture = CompletableFutureCompat<Source>()
-    private val infoFuture = CompletableFutureCompat<UrlResponseInfo>()
-
     @Volatile
     private var bodySource: CronetResponseSource? = null
     private var redirectResponse = false
     private var terminalBeforeHeaders = false
     private var boundRequest: UrlRequest? = null
+    @Volatile
+    private var cookieSave: FutureTask<Unit>? = null
 
     internal var requestMethod: String? = null
+    internal var managedRedirects = false
+    internal var redirectLocation: String? = null
+        private set
     internal var deadlineNanos: Long? = null
     private var uploadPending: CountDownLatch? = null
     internal val bufferedSource by lazy { source.buffer() }
@@ -85,23 +89,27 @@ open class SourceCallback(
     internal var responseLength = -1L
         private set
 
-    val sourceFuture: Future<Source> get() = bodyFuture
-    val urlResponseInfoFuture: Future<UrlResponseInfo> get() = infoFuture
+    val sourceFuture: Future<Source>
+        field = CompletableFutureCompat<Source>()
+    val urlResponseInfoFuture: Future<UrlResponseInfo>
+        field = CompletableFutureCompat<UrlResponseInfo>()
 
     /** Available once response headers have been received. */
     val downloadControl: DownloadControl? get() = bodySource
 
     val source: Source
         @Throws(IOException::class)
-        get() = await(bodyFuture)
+        get() = await(sourceFuture)
 
     val urlResponseInfo: UrlResponseInfo
         @Throws(IOException::class)
-        get() = await(infoFuture)
+        get() = await(urlResponseInfoFuture)
 
     val code: Int get() = urlResponseInfo.httpStatusCode
-    fun isSuccess() = code in 200..299
+
     val message: String get() = urlResponseInfo.httpStatusText
+
+    fun isSuccess() = code in 200..299
 
     private fun <T> await(future: Future<T>): T {
         try {
@@ -131,31 +139,72 @@ open class SourceCallback(
     override fun onRedirectReceived(
         urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo, nextUrl: String
     ) {
-        if (isFollowRedirect) {
-            urlRequest.followRedirect()
+        if (isFollowRedirect && !managedRedirects) {
+            followStandaloneRedirect(urlRequest, urlResponseInfo)
         } else {
-            publish(urlRequest, urlResponseInfo, redirect = true)
+            publish(urlRequest, urlResponseInfo, nextUrl)
             urlRequest.cancel()
+        }
+    }
+
+    private fun followStandaloneRedirect(urlRequest: UrlRequest, info: UrlResponseInfo) {
+        val jar = cookieJar
+        val setCookies = info.setCookieHeaderValues()
+        if (jar == null || jar === CookieJar.NO_COOKIES || info.wasCached() || setCookies.isEmpty()) {
+            urlRequest.followRedirect()
+            return
+        }
+        val task = FutureTask {
+            var completed = false
+            try {
+                saveCookies(jar, info, setCookies)
+                completed = true
+            } catch (_: Exception) {
+                Logger.getLogger("OkCronet").warning("Failed to save redirect cookies")
+                completed = true
+            } finally {
+                cookieSave = null
+                if (!completed && failBeforeHeaders(IOException("Failed to save redirect cookies"))) {
+                    urlRequest.cancel()
+                }
+            }
+            val canFollow = synchronized(this) { !terminalBeforeHeaders && bodySource == null }
+            if (canFollow) urlRequest.followRedirect()
+        }
+        cookieSave = task
+        if (urlResponseInfoFuture.isDone || sourceFuture.isDone) {
+            abort(IOException("Response future canceled"))
+            return
+        }
+        try {
+            cookieWrites.execute(task)
+        } catch (_: RejectedExecutionException) {
+            cookieSave = null
+            Logger.getLogger("OkCronet").warning("Failed to save redirect cookies")
+            urlRequest.followRedirect()
         }
     }
 
     override fun onResponseStarted(urlRequest: UrlRequest, urlResponseInfo: UrlResponseInfo) {
         try {
-            publish(urlRequest, urlResponseInfo, redirect = false)
+            publish(urlRequest, urlResponseInfo)
         } catch (e: IOException) {
             failBeforeHeaders(e)
             urlRequest.cancel()
         }
     }
 
-    private fun publish(request: UrlRequest, info: UrlResponseInfo, redirect: Boolean) {
+    private fun publish(request: UrlRequest, info: UrlResponseInfo, nextUrl: String? = null) {
+        val redirect = nextUrl != null
         val stream = synchronized(this) {
             if (bodySource != null) return
             if (terminalBeforeHeaders) return@synchronized null
             redirectResponse = redirect
+            if (managedRedirects) redirectLocation = nextUrl
             responseLength = if (redirect) 0L else decodedLength(info)
             CronetResponseSource(
-                request, readTimeoutMillis, responseLength, redirect, progress
+                request, readTimeoutMillis, responseLength, redirect,
+                if (redirectLocation == null) progress else null
             ) { onBodyEnd?.invoke() }.also { source ->
                 deadlineNanos?.let { source.timeout().deadlineNanoTime(it) }
                 // Either future may immediately resume a consumer that calls read().
@@ -168,23 +217,50 @@ open class SourceCallback(
         }
         uploadPending?.countDown()
         val jar = cookieJar
-        if (jar == null || info.wasCached() || info.headerValues("Set-Cookie").isEmpty()) {
+        val setCookies = info.setCookieHeaderValues()
+        if (jar == null || jar === CookieJar.NO_COOKIES || info.wasCached() || setCookies.isEmpty()) {
             publishFutures(stream, info)
-        } else {
-            // Save before publishing to the consumer, without running user code on Cronet.
-            cookieExecutor.submit {
-                try {
-                    saveCookies(jar, info)
-                } finally {
-                    publishFutures(stream, info)
+            return
+        }
+
+        fun afterSave(error: Throwable?) {
+            cookieSave = null
+            if (error != null) {
+                if (redirectLocation != null) {
+                    abort(IOException("Failed to save redirect cookies", error))
+                    return
                 }
+                Logger.getLogger("OkCronet").warning("Failed to save response cookies")
             }
+            publishFutures(stream, info)
+        }
+
+        val task = FutureTask {
+            try {
+                saveCookies(jar, info, setCookies)
+                afterSave(null)
+            } catch (e: Exception) {
+                afterSave(e)
+            } catch (e: Error) {
+                afterSave(e)
+                throw e
+            }
+        }
+        cookieSave = task
+        if (urlResponseInfoFuture.isDone || sourceFuture.isDone) {
+            abort(IOException("Response future canceled"))
+            return
+        }
+        try {
+            cookieWrites.execute(task)
+        } catch (e: RejectedExecutionException) {
+            afterSave(e)
         }
     }
 
     private fun publishFutures(stream: CronetResponseSource, info: UrlResponseInfo) {
-        val hasSource = bodyFuture.complete(stream)
-        val hasInfo = infoFuture.complete(info)
+        val hasSource = sourceFuture.complete(stream)
+        val hasInfo = urlResponseInfoFuture.complete(info)
         if (!hasSource || !hasInfo) stream.cancel(IOException("Response future canceled"))
     }
 
@@ -203,11 +279,12 @@ open class SourceCallback(
         return length.coerceAtLeast(-1L)
     }
 
-    private fun saveCookies(jar: CookieJar, info: UrlResponseInfo) {
+    private fun saveCookies(jar: CookieJar, info: UrlResponseInfo, setCookies: List<String>) {
         val url = info.url.toHttpUrl()
         val headers = Headers.Builder()
-        for (value in info.headerValues("Set-Cookie")) headers.addUnsafeNonAscii("Set-Cookie", value)
-        jar.save(url, Cookie.parseAll(url, headers.build()))
+        for (value in setCookies) headers.addUnsafeNonAscii("Set-Cookie", value)
+        val cookies = Cookie.parseAll(url, headers.build())
+        if (cookies.isNotEmpty()) jar.save(url, cookies)
     }
 
     override fun onReadCompleted(
@@ -251,9 +328,13 @@ open class SourceCallback(
     }
 
     private fun failWaitingConsumers(error: IOException) {
-        if (!bodyFuture.isDone) bodyFuture.completeExceptionally(error)
-        if (!infoFuture.isDone) infoFuture.completeExceptionally(error)
+        if (!sourceFuture.isDone) sourceFuture.completeExceptionally(error)
+        if (!urlResponseInfoFuture.isDone) urlResponseInfoFuture.completeExceptionally(error)
         uploadPending?.countDown()
+        cookieSave?.let {
+            it.cancel(true)
+            cookieWrites.remove(it)
+        }
     }
 
     internal fun abort(error: IOException) {
@@ -270,8 +351,6 @@ open class SourceCallback(
     }
 
     companion object {
-        private val cookieExecutor by lazy { Executors.newCachedThreadPool() }
-
         /**
          * 扩展方法
          * 获取结果，并写入到 BufferedSink
@@ -326,3 +405,6 @@ open class SourceCallback(
 
 internal fun UrlResponseInfo.headerValues(name: String): List<String> =
     allHeaders[name] ?: allHeaders.entries.firstOrNull { it.key.equals(name, true) }?.value.orEmpty()
+
+internal fun UrlResponseInfo.setCookieHeaderValues(): List<String> =
+    allHeadersAsList.mapNotNull { if (it.key.equals("Set-Cookie", ignoreCase = true)) it.value else null }

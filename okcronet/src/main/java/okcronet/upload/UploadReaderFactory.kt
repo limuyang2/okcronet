@@ -39,14 +39,18 @@ internal object UploadReaderFactory {
     fun create(
         body: RequestBody,
         writeTimeoutMillis: Long,
-        expectedLength: Long? = null
     ): ReaderUploadDataProvider {
+        val reader = open(body, writeTimeoutMillis, null)
+        return ReaderUploadDataProvider(reader, reader is MemoryUploadReader)
+    }
+
+    fun open(body: RequestBody, writeTimeoutMillis: Long, expectedLength: Long?): UploadReader {
         try {
             val length = body.length()
             if (length < -1L || expectedLength != null && expectedLength != length) {
                 throw IOException("Invalid upload length $length, expected $expectedLength")
             }
-            val reader = directReader(body, length) ?: when {
+            return directReader(body, length) ?: when {
                 body is MultipartBody -> MultipartUploadReader(body, length, writeTimeoutMillis)
                 length == 0L -> MemoryUploadReader(ByteBuffer.allocate(0))
                 else -> {
@@ -54,7 +58,6 @@ internal object UploadReaderFactory {
                     if (length in 1..SMALL_BODY_LIMIT) BufferedUploadReader(pipe) else pipe
                 }
             }
-            return ReaderUploadDataProvider(reader, reader is MemoryUploadReader)
         } catch (failure: Throwable) {
             // Readers open files and start writers lazily. During construction only the
             // caller's transferred descriptors (including unvisited parts) need closing.

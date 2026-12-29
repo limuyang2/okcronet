@@ -175,18 +175,11 @@ internal fun Closeable.closeQuietly() {
 }
 
 
-fun UrlRequest.Builder.addCookie(cookies: List<Cookie>) : UrlRequest.Builder {
-    // 设置 cookie
-    if (cookies.isNotEmpty()) {
-        val stringBuilder = StringBuilder()
-        for (cookie in cookies) {
-            stringBuilder.append(cookie.toString()).append(";")
-        }
-        if (stringBuilder.isNotEmpty()) {
-            this.addHeader("Cookie", stringBuilder.toString())
-        }
-    }
-    return this
+internal fun cookieHeader(cookies: List<Cookie>): String =
+    cookies.joinToString("; ") { "${it.name}=${it.value}" }
+
+fun UrlRequest.Builder.addCookie(cookies: List<Cookie>): UrlRequest.Builder = apply {
+    if (cookies.isNotEmpty()) addHeader("Cookie", cookieHeader(cookies))
 }
 
 fun UrlRequest.Builder.setRequestBody(body: RequestBody, writeTimeoutMillis: Long = 20_000): UrlRequest.Builder {

@@ -72,7 +72,7 @@ internal class FileUploadReader(
     }
 
     // Bind the path when Cronet first obtains the length, even for empty files.
-    fun prepare() {
+    override fun prepare() {
         if (channel == null) open()
     }
 

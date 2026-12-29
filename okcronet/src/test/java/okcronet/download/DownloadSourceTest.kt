@@ -393,20 +393,23 @@ private class HeldRequest(callback: SourceCallback) : FakeRequest(callback, byte
 
 internal class Info(
     private val headers: Map<String, List<String>> = emptyMap(),
-    private val status: Int = 200
+    private val status: Int = 200,
+    private val address: String = "https://example.com/data",
+    private val cached: Boolean = false,
+    var received: Long = 0
 ) : UrlResponseInfo() {
     override fun getHttpStatusCode() = status
-    override fun getUrl() = "https://example.com/data"
+    override fun getUrl() = address
     override fun getHttpStatusText() = "OK"
     override fun getNegotiatedProtocol() = "h2"
     override fun getProxyServer() = ""
-    override fun getReceivedByteCount() = 0L
+    override fun getReceivedByteCount() = received
     override fun getAllHeadersAsList() = headers.flatMap { (name, values) ->
         values.map { java.util.AbstractMap.SimpleEntry(name, it) as MutableMap.MutableEntry<String, String> }
     }
     override fun getUrlChain() = listOf(url)
     override fun getAllHeaders() = headers
-    override fun wasCached() = false
+    override fun wasCached() = cached
 }
 
 internal open class FakeRequest(
@@ -420,7 +423,7 @@ internal open class FakeRequest(
     var cancels = 0
     val buffers = mutableListOf<ByteBuffer>()
     override fun start() = callback.onResponseStarted(this, info)
-    override fun followRedirect() = error("Unexpected redirect")
+    override fun followRedirect(): Unit = error("Unexpected redirect")
     override fun getStatus(listener: StatusListener) = Unit
     override fun isDone() = cancels > 0
     override fun read(target: ByteBuffer) {

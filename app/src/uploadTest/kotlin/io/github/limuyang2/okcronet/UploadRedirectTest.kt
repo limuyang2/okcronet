@@ -1,11 +1,16 @@
 package io.github.limuyang2.okcronet
 
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 import okcronet.Call
 import okcronet.Callback
 import okcronet.CronetClient
 import okcronet.UploadProgress
+import okcronet.http.Cookie
+import okcronet.http.CookieJar
+import okcronet.http.HttpUrl
+import okcronet.http.HttpUrl.Companion.toHttpUrl
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody
@@ -20,6 +25,9 @@ import org.chromium.net.CronetEngine
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -55,6 +63,80 @@ class UploadRedirectTest {
         server.close()
         worker.shutdownNow()
         engine.shutdown()
+    }
+
+    @Test
+    fun managedRedirects_replayDescriptorAndSaveCookiesBeforeEachHop() {
+        val file = File.createTempFile("cookie-replay", ".bin", context.cacheDir)
+        val bytes = ByteArray(65537) { it.toByte() }
+        file.writeBytes(bytes)
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val fd = descriptor.fileDescriptor
+        val jar = object : CookieJar by CookieJar.NO_COOKIES {
+            var saved = emptyList<Cookie>()
+            override fun load(url: HttpUrl) = saved
+            override fun save(url: HttpUrl, cookies: List<Cookie>) { saved = cookies }
+        }
+        val request = Request.Builder().url(url).post(descriptor.toRequestBody())
+            .header("Authorization", "local").build()
+        val call = CronetClient.Builder(engine).setCookieJar(jar).build().newCall(request)
+        try {
+            ServerSocket(0, 1, server.inetAddress).use { second ->
+                second.soTimeout = 8000
+                val last = "http://127.0.0.1:${second.localPort}/end"
+                val incoming = worker.submit {
+                    for ((index, status) in listOf(307, 308, 303, 200).withIndex()) {
+                        val listener = if (status == 200) second else server
+                        listener.accept().use { socket ->
+                            socket.soTimeout = 8000
+                            val source = socket.source().buffer()
+                            val method = source.readUtf8LineStrict().substringBefore(' ')
+                            val headers = source.readHeaders()
+                            assertEquals(if (index == 0) null else "step=$index", headers["cookie"])
+                            if (status == 200) {
+                                assertEquals("GET", method)
+                                assertNull(headers["authorization"])
+                                assertNull(headers["content-type"])
+                                assertFalse(fd.valid())
+                            } else {
+                                assertEquals("POST", method)
+                                assertEquals("local", headers["authorization"])
+                                assertArrayEquals(bytes, source.readBody(headers))
+                            }
+                            val target = if (status == 303) last else "$url/$status"
+                            val location = if (status == 200) "" else "Location: $target\r\n"
+                            val cookie = "Set-Cookie: step=${index + 1}; Path=/; SameSite=Lax; HttpOnly\r\n"
+                            val reply = "HTTP/1.1 $status OK\r\n$location$cookie" +
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            socket.getOutputStream().write(reply.toByteArray())
+                        }
+                    }
+                }
+                try {
+                    call.awaitResponse().use {
+                        assertSame(request, it.request)
+                        assertEquals(listOf(url, "$url/307", "$url/308", last), it.urlChain)
+                        assertTrue(it.receivedByteCount > 0)
+                        it.body!!.bytes()
+                    }
+                    assertEquals("4", jar.saved.single().value)
+                    assertEquals("Lax", jar.saved.single().sameSite)
+                } finally {
+                    incoming.get(3, TimeUnit.SECONDS)
+                }
+            }
+        } finally {
+            call.cancel()
+            descriptor.close()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun apkContainsPublicSuffixRules() {
+        val host = "https://app.example.co.uk".toHttpUrl()
+        assertNull(Cookie.parse(host, "id=1; Domain=co.uk"))
+        assertFalse(Cookie.parse(host, "id=1; Domain=example.co.uk")!!.hostOnly)
     }
 
     @Test
@@ -197,12 +279,7 @@ class UploadRedirectTest {
                     socket.soTimeout = 8000
                     val source = socket.source().buffer()
                     assertTrue(source.readUtf8LineStrict().startsWith("POST "))
-                    val headers = mutableMapOf<String, String>()
-                    while (true) {
-                        val line = source.readUtf8LineStrict()
-                        if (line.isEmpty()) break
-                        headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
-                    }
+                    val headers = source.readHeaders()
                     assertEquals("upload", headers["x-test"])
                     assertEquals(call.request().header("Content-Type"), headers["content-type"])
                     assertArrayEquals(expected, source.readBody(headers))
@@ -220,6 +297,15 @@ class UploadRedirectTest {
             }
         } finally {
             incoming.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun BufferedSource.readHeaders(): Map<String, String> {
+        val headers = mutableMapOf<String, String>()
+        while (true) {
+            val line = readUtf8LineStrict()
+            if (line.isEmpty()) return headers
+            headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
         }
     }
 

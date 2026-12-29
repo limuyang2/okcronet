@@ -32,6 +32,7 @@ import okcronet.transfer.MainThreadExecutor
 import okcronet.upload.UploadProgressConfig
 import org.chromium.net.UrlRequest
 import java.io.IOException
+import java.net.ProtocolException
 import java.net.URL
 import java.util.concurrent.Executor
 import kotlin.reflect.KClass
@@ -85,6 +86,33 @@ class Request private constructor(
     fun <T> tag(type: Class<out T>): T? = tag(type.kotlin)
 
     fun newBuilder(): Builder = Builder(this)
+
+    internal fun redirect(code: Int, location: String): Request {
+        val target = url.resolve(location) ?: throw ProtocolException("Invalid redirect URL")
+        val toGet = when (code) {
+            301, 302 -> method == "POST"
+            303 -> method != "HEAD"
+            else -> false
+        }
+        val next = headers.newBuilder()
+        if (toGet) {
+            next.removeAll("Content-Length")
+            next.removeAll("Transfer-Encoding")
+            next.removeAll("Content-Type")
+            next.removeAll("Content-Encoding")
+        }
+        if (url.scheme != target.scheme || url.host != target.host || url.port != target.port) {
+            next.removeAll("Cookie")
+            next.removeAll("Authorization")
+            next.removeAll("Proxy-Authorization")
+            next.removeAll("Host")
+        }
+        // The upload reader has already bound the length and file for this body.
+        return Request(
+            target, if (toGet) "GET" else method, next.build(), if (toGet) null else body,
+            priority, disableCache, tags
+        )
+    }
 
     class Builder {
         private var url: HttpUrl? = null

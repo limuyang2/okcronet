@@ -210,19 +210,27 @@ class DownloadCallTest {
     }
 }
 
-private class TestEngine(private val create: (UrlRequest.Callback) -> UrlRequest) : CronetEngine() {
+internal class TestEngine(private val create: Builder.(UrlRequest.Callback) -> UrlRequest) : CronetEngine() {
     override fun newUrlRequestBuilder(
         url: String,
         callback: UrlRequest.Callback,
         executor: Executor
-    ): UrlRequest.Builder = object : UrlRequest.Builder() {
-        override fun build() = create(callback)
-        override fun addHeader(name: String, value: String) = this
+    ) = Builder(url, callback)
+
+    inner class Builder(val url: String, private val listener: UrlRequest.Callback) : UrlRequest.Builder() {
+        val headers = okcronet.http.Headers.Builder()
+        var method = ""
+        var upload: UploadDataProvider? = null
+
+        override fun build() = create(listener)
+        override fun addHeader(name: String, value: String) = apply { headers.add(name, value) }
         override fun allowDirectExecutor() = this
         override fun disableCache() = this
-        override fun setHttpMethod(method: String) = this
+        override fun setHttpMethod(method: String) = apply { this.method = method }
         override fun setPriority(priority: Int) = this
-        override fun setUploadDataProvider(provider: UploadDataProvider, executor: Executor) = error("upload")
+        override fun setUploadDataProvider(provider: UploadDataProvider, executor: Executor) = apply {
+            upload = provider
+        }
     }
 
     override fun getVersionString() = "test"

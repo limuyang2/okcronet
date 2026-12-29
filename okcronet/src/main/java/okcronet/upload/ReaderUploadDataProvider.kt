@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal interface UploadReader : Closeable {
     val contentLength: Long
 
+    fun prepare() = Unit
+
     /** Advance position by the returned count, preserve limit and return -1 only at EOF. */
     @Throws(IOException::class)
     fun read(target: ByteBuffer): Int
@@ -58,7 +60,6 @@ internal class ReaderUploadDataProvider(
     private var attempt = 0
     private var started = false
     private var lengthAccepted = false
-    var onClosed: (() -> Unit)? = null
     var onBodySupplied: (() -> Unit)? = null
 
     fun observe(dispatcher: UploadProgressDispatcher) {
@@ -68,13 +69,11 @@ internal class ReaderUploadDataProvider(
 
     override fun getLength(): Long {
         checkOpen()
-        if (reader is FileUploadReader) {
-            try {
-                reader.prepare()
-            } catch (e: Exception) {
-                closeAfterFailure(e)
-                throw e
-            }
+        try {
+            reader.prepare()
+        } catch (e: Exception) {
+            closeAfterFailure(e)
+            throw e
         }
         if (contentLength == 0L) reportEmptyBody(accepted = true)
         return contentLength
@@ -168,30 +167,11 @@ internal class ReaderUploadDataProvider(
         }
     }
 
-    fun cancel() {
-        // Never queue cancellation behind the reads it must wake.
-        progress?.abort(attempt)
-        if (closed.compareAndSet(false, true)) {
-            onClosed?.invoke()
-            cleanupExecutor.execute {
-                try {
-                    reader.close()
-                } catch (_: IOException) {
-                    // Cancellation already owns the terminal result.
-                }
-            }
-        }
-    }
-
     override fun close() {
-        if (closed.compareAndSet(false, true)) {
-            onClosed?.invoke()
-            reader.close()
-        }
+        if (closed.compareAndSet(false, true)) reader.close()
     }
 
-    private companion object {
+    companion object {
         val uploadExecutor = Executors.newFixedThreadPool(4)
-        val cleanupExecutor = Executors.newCachedThreadPool()
     }
 }
