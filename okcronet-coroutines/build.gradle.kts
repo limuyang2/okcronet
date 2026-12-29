@@ -41,7 +41,7 @@ dependencies {
     testImplementation(libs.squareup.okio)
 }
 
-val versionName = "1.1.0"
+val versionName = "2.0.0"
 
 afterEvaluate {
     publishing {

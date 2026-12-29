@@ -51,7 +51,7 @@ dependencies {
 
 //---------- maven upload info -----------------------------------
 
-val versionName = "1.1.0"
+val versionName = "2.0.0"
 
 var signingKeyId = ""//签名的密钥后8位
 var signingPassword = ""//签名设置的密码
