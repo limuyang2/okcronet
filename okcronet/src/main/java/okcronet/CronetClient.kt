@@ -66,7 +66,7 @@ class CronetClient private constructor(
     /** Copies the configuration, sharing the engine and, by default, the dispatcher and cancelAll(). */
     fun newBuilder(): Builder = Builder(this)
 
-    /** Cancels queued calls, running calls and open downloads on the shared dispatcher. */
+    /** Cancels queued and running calls, open downloads and SSE subscriptions, including backoff. */
     fun cancelAll() {
         dispatcher.cancelAll()
     }

@@ -163,7 +163,7 @@ suspend fun readText(client: CronetClient, request: Request): String {
 
 `awaitString()`, `awaitBytes()` and `awaitByteString()` read an entire successful body into memory. Use a new Call for each operation. The shortcuts, line and byte streams, and SSE throw `HttpStatusException` (a `ProtocolException`) for rejected HTTP statuses. It exposes `code`, `url`, `headers`, `requestId` (X-Request-ID) and `retryAfterMillis`. Error previews are off by default. The example captures up to 4096 bytes within 500 ms. Read the available ByteString prefix from `e.errorBodyPreview`.
 
-`response.retryAfterMillis()` accepts seconds or an HTTP date. It returns zero for a past date and null for missing, duplicate or invalid values. `CronetTimeoutException.phase` reports `CALL`, `RESPONSE_HEADERS` (including cookie waits), `READ`, `WRITE`, `FIRST_EVENT` or `UNKNOWN`.
+`response.retryAfterMillis()` accepts seconds or an HTTP date. It returns zero for a past date and null for missing, duplicate or invalid values. `CronetTimeoutException.phase` reports `CALL`, `RESPONSE_HEADERS` (including cookie waits), `READ`, `WRITE`, `FIRST_EVENT`, `SSE_SESSION` or `UNKNOWN`.
 
 ## Server-sent events
 
@@ -189,7 +189,7 @@ suspend fun subscribe(client: CronetClient, url: String) {
 }
 ```
 
-Each collection starts a Call. Cancellation and early completion release the stream. SSE requires HTTP 200 with `text/event-stream`. HTTP 204 completes normally. Events include `id`, `type`, `data` and the latest valid `retryMillis` hint. Each subscription makes a single attempt. Set `Last-Event-ID` to resume explicitly and handle application-specific markers such as `[DONE]` in the collector.
+Each collection starts a Call. Cancellation and early completion release the stream. SSE requires HTTP 200 with `text/event-stream`. HTTP 204 completes normally. Events include `id`, `type`, `data` and the latest valid `retryMillis` hint. By default each subscription makes a single attempt. Set `Last-Event-ID` to resume explicitly and handle application-specific markers such as `[DONE]` in the collector.
 
 The client read timeout applies while waiting for headers. The event body idle timeout defaults to zero. The overall Call timeout still applies. Both a raw line and the joined event data default to a 1 MiB limit. Logging interceptors should skip body previews for event streams.
 
@@ -221,12 +221,25 @@ import okcronet.CronetClient
 import okcronet.http.Request
 import okcronet.sse.EventSourceOptions
 import okcronet.sse.SseEvent
+import okcronet.sse.SseReconnectPolicy
 import okcronet.sse.eventSourceSessionFlow
 
 suspend fun observe(client: CronetClient, request: Request) {
     val options = EventSourceOptions.Builder()
         .firstEventTimeoutMillis(15_000)
         .idleTimeoutMillis(60_000)
+        .sessionTimeoutMillis(600_000)
+        .reconnectPolicy(
+            SseReconnectPolicy.Builder()
+                .maxRetries(5)
+                .initialDelayMillis(1_000)
+                .maxDelayMillis(30_000)
+                .multiplier(2.0)
+                .jitter(0.2)
+                .retryOnHttp429(true)
+                .retryOnHttp503(true)
+                .build()
+        )
         .build()
     client.eventSourceSessionFlow(request, options).collect { event ->
         when (event) {
@@ -234,6 +247,7 @@ suspend fun observe(client: CronetClient, request: Request) {
             is SseEvent.Message -> println(event.data)
             is SseEvent.Comment -> println(event.comment)
             is SseEvent.Retry -> println(event.retryMillis)
+            is SseEvent.Reconnecting -> println("Retry #${event.attempt} in ${event.delayMillis} ms")
             is SseEvent.Closed -> println(event.metrics.eventCount)
         }
     }
@@ -243,6 +257,16 @@ suspend fun observe(client: CronetClient, request: Request) {
 `Open` delivers validated response metadata with an empty body. Comments and valid retry lines are delivered immediately, corresponding to `onComment` and `onRetry` in the callback API. The ordinary `eventSourceFlow` only emits data messages. HTTP 204 emits only `Closed`. Failures propagate as exceptions. The first-event timeout defaults to zero. It runs from header acceptance through the first complete data message, including time waiting for a read slot. Heartbeats and retry hints never reset it.
 
 Each session event carries `metrics` with elapsed time from collection to headers, first message and current event, message count, received bytes, last event ID and negotiated protocol. Network bytes include decoded body prefetch. Custom response bodies report bytes consumed by the parser.
+
+### Reconnection and resumption
+
+Reconnection is off by default. The example above enables it for GET subscriptions without a body. Java callers can pass the same options to `EventSources.createFactory(client, options)`. POST requests and one-shot bodies are never replayed automatically. Stop collecting at application-specific end markers when consuming a finite stream.
+
+- EOF, network loss, response header timeouts, first-event timeouts and idle reads can trigger another attempt. HTTP errors are terminal by default. Opt in separately for 429 and 503. HTTP 204 completes normally. Authentication failures, protocol errors, size limits, Call deadlines and cancellation end the subscription.
+- `maxRetries` limits additional requests across the entire subscription, defaulting to five. Once exhausted, EOF emits `Closed` and failures propagate the last exception. The default delay starts at one second, doubles on each retry, varies by 20% and caps at 30 seconds. The latest SSE `retry` replaces the initial delay and sets a minimum, subject to the cap. HTTP `Retry-After` is an additional lower bound that may exceed the cap.
+- Each retry sends the most recent `Last-Event-ID` committed by a blank line. An empty `id:` clears the header. An incomplete block cannot advance it. Resumption requires server support. Deduplicate messages in the application if needed.
+- `Retry` is a server hint. `Reconnecting` announces a scheduled retry with a one-based `attempt`, `delayMillis` and a `cause` (null for EOF). Java receives `onReconnecting(source, event)`. Each accepted stream emits `Open`, with a single terminal callback for the subscription. Message counts, bytes and `metrics.reconnectCount` accumulate across connections. The latter counts only retries already started. Java callbacks can read the latest snapshot with `source.getMetrics()`.
+- Each Call has its own timeout and each accepted connection starts a new first-event deadline. `sessionTimeoutMillis` covers the whole subscription including delays, defaults to zero (unlimited) and reports `SSE_SESSION` on expiry. Backoff holds no request or read slots. Cancel collection, call `stream.cancel()` or cancel by tag while waiting.
 
 ## Line and byte streams
 

@@ -9,11 +9,12 @@ import java.net.ProtocolException
 internal class ServerSentEventReader(
     source: BufferedSource,
     private val maxEventBytes: Int,
-    initialId: String? = null
+    initialId: String? = null,
+    initialRetryMillis: Long? = null
 ) {
     private val lines = StreamLineReader(source, maxEventBytes)
     private var firstLine = true
-    private var retryMillis: Long? = null
+    private var retryMillis = initialRetryMillis
     private var type: String? = null
     private var data: StringBuilder? = null
     private var dataBytes = 0L

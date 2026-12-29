@@ -101,6 +101,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         val readTimeoutMillis = realChain?.readTimeoutMillis() ?: client.readTimeoutMillis
         val writeTimeoutMillis = realChain?.writeTimeoutMillis() ?: client.writeTimeoutMillis
         val original = chain.request()
+        if (call is RealCall && original.method != "GET") call.hasNonGetExchange = true
         val upload = original.body?.let { body ->
             val length = original.header("Content-Length")?.toLongOrNull() ?: -1L
             val config = original.tag(UploadProgressConfig::class)

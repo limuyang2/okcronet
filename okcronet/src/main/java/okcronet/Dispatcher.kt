@@ -20,6 +20,8 @@ class Dispatcher() {
     private val submitting = ThreadLocal<ArrayDeque<AsyncCall>>()
     // A delivered response no longer occupies an execution slot but is still cancelable.
     private val downloads = mutableMapOf<SourceCallback, Call>()
+    // Subscriptions survive a Call's EOF and occupy no execution slot during backoff.
+    private val subscriptions = mutableMapOf<() -> Unit, Request>()
 
     constructor(executorService: ExecutorService) : this() {
         executor = executorService
@@ -136,23 +138,40 @@ class Dispatcher() {
         downloads.remove(callback)
     }
 
+    @Synchronized
+    internal fun trackSubscription(request: Request, cancel: () -> Unit) {
+        subscriptions[cancel] = request
+    }
+
+    @Synchronized
+    internal fun releaseSubscription(cancel: () -> Unit) {
+        subscriptions.remove(cancel)
+    }
+
     internal fun cancelMatching(matches: (Request) -> Boolean) {
         // An arbitrary tag's equals() may re-enter the dispatcher. Snapshot queued calls
         // first so that canceling a running call cannot promote them ahead of cancellation.
-        val calls = synchronized(this) {
-            readyAsyncCalls.keys.toSet() + runningCalls() + downloads.values
+        val calls: Set<Call>
+        val sessions: List<Pair<() -> Unit, Request>>
+        synchronized(this) {
+            calls = readyAsyncCalls.keys.toSet() + runningCalls() + downloads.values
+            sessions = subscriptions.toList()
         }
+        sessions.forEach { (cancel, request) -> if (matches(request)) cancel() }
         calls.filter { matches(it.request()) }.forEach { it.cancel() }
     }
 
     fun cancelAll() {
         val queued: List<AsyncCall>
         val running: Set<Call>
+        val sessions: List<() -> Unit>
         synchronized(this) {
             queued = readyAsyncCalls.values.toList()
             readyAsyncCalls.clear()
             running = runningCalls().toSet() + downloads.values
+            sessions = subscriptions.keys.toList()
         }
+        sessions.forEach { it() }
         queued.forEach {
             it.call.cancel()
             it.failQueued()

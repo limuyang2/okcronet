@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -16,10 +17,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -36,7 +39,7 @@ import io.github.limuyang2.okcronet.ui.components.StatusPill
 @Composable
 fun EventStreamScreen(
     state: EventStreamUiState,
-    onEdit: (String, Boolean, String) -> Unit,
+    onEdit: (String, Boolean, String, Boolean) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -58,6 +61,7 @@ fun EventStreamScreen(
                     StatusPill(
                         text = when {
                             !running -> state.status.label
+                            state.reconnectAttempt != null -> "第 ${state.reconnectAttempt} 次重连中"
                             state.metrics == null -> "连接中"
                             state.eventCount == 0L -> "已连接 · 等待首条事件"
                             else -> "接收中"
@@ -70,7 +74,7 @@ fun EventStreamScreen(
                     listOf("GET", "POST").forEachIndexed { index, method ->
                         SegmentedButton(
                             selected = state.post == (index == 1),
-                            onClick = { onEdit(state.url, index == 1, state.body) },
+                            onClick = { onEdit(state.url, index == 1, state.body, state.autoReconnect) },
                             enabled = !running,
                             shape = SegmentedButtonDefaults.itemShape(index, 2),
                             label = { Text(method) },
@@ -79,7 +83,7 @@ fun EventStreamScreen(
                 }
                 OutlinedTextField(
                     value = state.url,
-                    onValueChange = { onEdit(it, state.post, state.body) },
+                    onValueChange = { onEdit(it, state.post, state.body, state.autoReconnect) },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("SSE 地址") },
                     placeholder = { Text("https://example.com/events") },
@@ -90,7 +94,7 @@ fun EventStreamScreen(
                 if (state.post) {
                     OutlinedTextField(
                         value = state.body,
-                        onValueChange = { onEdit(state.url, true, it) },
+                        onValueChange = { onEdit(state.url, true, it, false) },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("JSON 请求体") },
                         minLines = 2,
@@ -99,6 +103,20 @@ fun EventStreamScreen(
                         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         shape = shape,
                     )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().toggleable(
+                            value = state.autoReconnect,
+                            enabled = !running,
+                            role = Role.Switch,
+                            onValueChange = { onEdit(state.url, false, state.body, it) },
+                        ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("断开后自动重连（最多 5 次）", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = state.autoReconnect, onCheckedChange = null, enabled = !running)
+                    }
                 }
                 Button(
                     onClick = if (running) onStop else onStart,
@@ -131,6 +149,11 @@ fun EventStreamScreen(
                     if (state.commentCount > 0 || state.retryMillis != null) {
                         val retry = state.retryMillis?.let { "  ·  建议重试间隔 ${formatDuration(it)}" }.orEmpty()
                         Text("注释 / 心跳 ${state.commentCount}$retry", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (metrics.reconnectCount > 0 || running && state.reconnectAttempt != null) {
+                        val wait = state.reconnectDelayMillis?.takeIf { running }
+                            ?.let { "  ·  本次等待 ${formatDuration(it)}" }.orEmpty()
+                        Text("已重连 ${metrics.reconnectCount} 次$wait", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }

@@ -22,7 +22,9 @@ import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody.Companion.toRequestBody
+import okcronet.sse.EventSourceOptions
 import okcronet.sse.SseEvent
+import okcronet.sse.SseReconnectPolicy
 import okcronet.sse.eventSourceSessionFlow
 import org.chromium.net.RequestFinishedInfo
 import java.io.File
@@ -519,14 +521,18 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun editEvents(url: String, post: Boolean, body: String) {
-        _events.update { it.copy(url = url, post = post, body = body, errorMessage = null) }
+    fun editEvents(url: String, post: Boolean, body: String, autoReconnect: Boolean = false) {
+        _events.update {
+            it.copy(url = url, post = post, body = body, autoReconnect = autoReconnect && !post, errorMessage = null)
+        }
     }
 
     fun startEvents() {
         if (eventJob?.isActive == true) return
         val config = _events.value
-        _events.value = EventStreamUiState(config.url, config.post, config.body, status = TransferStatus.Running)
+        _events.value = EventStreamUiState(
+            config.url, config.post, config.body, config.autoReconnect, status = TransferStatus.Running
+        )
         eventJob = viewModelScope.launch {
             val start = System.nanoTime()
             val timer = launch {
@@ -538,7 +544,11 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val builder = Request.Builder().url(config.url.trim())
                 if (config.post) builder.post(config.body.toRequestBody(JSON_MEDIA_TYPE))
-                eventClient.eventSourceSessionFlow(builder.build()).collect { event ->
+                val options = EventSourceOptions.Builder()
+                if (config.autoReconnect && !config.post) {
+                    options.reconnectPolicy(SseReconnectPolicy.Builder().build())
+                }
+                eventClient.eventSourceSessionFlow(builder.build(), options.build()).collect { event ->
                     _events.update { it.withEvent(event) }
                 }
             } catch (e: CancellationException) {
@@ -560,7 +570,10 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
     private fun EventStreamUiState.withEvent(event: SseEvent): EventStreamUiState {
         val current = copy(metrics = event.metrics, elapsedMillis = event.metrics.durationMillis)
         return when (event) {
-            is SseEvent.Open -> current
+            is SseEvent.Open -> current.copy(reconnectAttempt = null, reconnectDelayMillis = null)
+            is SseEvent.Reconnecting -> current.copy(
+                reconnectAttempt = event.attempt, reconnectDelayMillis = event.delayMillis
+            )
             is SseEvent.Closed -> current.copy(status = TransferStatus.Completed)
             is SseEvent.Comment -> current.copy(commentCount = commentCount + 1)
             is SseEvent.Retry -> current.copy(retryMillis = event.retryMillis)

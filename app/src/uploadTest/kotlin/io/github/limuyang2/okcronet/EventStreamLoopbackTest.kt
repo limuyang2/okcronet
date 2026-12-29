@@ -28,6 +28,7 @@ import okcronet.sse.EventSourceOptions
 import okcronet.sse.EventSources
 import okcronet.sse.ServerSentEvent
 import okcronet.sse.SseEvent
+import okcronet.sse.SseReconnectPolicy
 import okcronet.sse.eventSourceFlow
 import okcronet.sse.eventSourceSessionFlow
 import okio.buffer
@@ -83,6 +84,31 @@ class EventStreamLoopbackTest {
         val event = runBlocking { withTimeout(5000) { client.eventSourceFlow(request).first() } }
         assertEquals(ServerSentEvent("9", null, "第一条"), event)
         finished.get(5, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun reconnectsWithLastEventIdAndStopsOn204() {
+        val finished = worker.submit {
+            server.accept().use { socket ->
+                socket.receive("GET")
+                socket.sendEvents("retry: 10\nid: 42\ndata: first\n\nid: 43\ndata: partial")
+            }
+            server.accept().use { socket ->
+                val headers = socket.receive("GET")
+                assertTrue(headers.any { it.equals("Last-Event-ID: 42", ignoreCase = true) })
+                socket.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+            }
+        }
+        val options = EventSourceOptions.Builder()
+            .reconnectPolicy(SseReconnectPolicy.Builder().maxRetries(2).jitter(0.0).build())
+            .build()
+        val events = runBlocking { withTimeout(5000) { client.eventSourceSessionFlow(request, options).toList() } }
+        finished.get(5, TimeUnit.SECONDS)
+        assertEquals("first", events.filterIsInstance<SseEvent.Message>().single().data)
+        assertEquals(10L, events.filterIsInstance<SseEvent.Reconnecting>().single().delayMillis)
+        val closed = events.filterIsInstance<SseEvent.Closed>().single()
+        assertEquals(1, closed.metrics.reconnectCount)
+        assertEquals("42", closed.metrics.lastEventId)
     }
 
     @Test
@@ -234,13 +260,14 @@ class EventStreamLoopbackTest {
         finished.get(4, TimeUnit.SECONDS)
     }
 
-    private fun Socket.receive(method: String, body: String = "", stream: Boolean = true) {
+    private fun Socket.receive(method: String, body: String = "", stream: Boolean = true): List<String> {
         soTimeout = 7000
         val input = source().buffer()
         assertTrue(input.readUtf8LineStrict().startsWith("$method /events "))
         val headers = generateSequence { input.readUtf8LineStrict() }.takeWhile { it.isNotEmpty() }.toList()
         if (stream) assertTrue(headers.any { it.equals("Accept: text/event-stream", ignoreCase = true) })
         if (body.isNotEmpty()) assertEquals(body, input.readUtf8(body.toByteArray().size.toLong()))
+        return headers
     }
 
     private fun Socket.sendEvents(events: String) {

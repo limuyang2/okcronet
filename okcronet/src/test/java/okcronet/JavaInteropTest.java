@@ -13,6 +13,8 @@ import okcronet.sse.EventSource;
 import okcronet.sse.EventSourceListener;
 import okcronet.sse.EventSourceOptions;
 import okcronet.sse.EventSources;
+import okcronet.sse.SseEvent;
+import okcronet.sse.SseReconnectPolicy;
 import okio.Buffer;
 import okio.BufferedSink;
 import org.junit.Test;
@@ -21,6 +23,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -75,6 +78,43 @@ public class JavaInteropTest {
         assertEquals(Long.valueOf(7000), error.getRetryAfterMillis());
         assertEquals(2, error.getErrorBodyPreview().size());
         assertFalse(output.toString().contains("private"));
+    }
+
+    @Test
+    public void reconnectingJavaListenerSeesOneTerminalCallback() throws Exception {
+        Info stream = new Info(Collections.singletonMap("Content-Type", Collections.singletonList("text/event-stream")),
+                200, "https://example.com/", false, 0L);
+        AtomicInteger calls = new AtomicInteger();
+        TestEngine transport = new TestEngine((builder, callback) -> {
+            calls.incrementAndGet();
+            return new FakeRequest(callback, "data: test\n\n".getBytes(), stream, 1);
+        });
+        CronetClient client = new CronetClient.Builder(transport).build();
+        EventSourceOptions options = new EventSourceOptions.Builder().sessionTimeoutMillis(3000)
+                .reconnectPolicy(new SseReconnectPolicy.Builder().maxRetries(1).initialDelayMillis(0)
+                        .maxDelayMillis(1000).multiplier(2.0).jitter(0.0).build()).build();
+        Request request = new Request.Builder().url("https://example.com/").build();
+        StringBuilder order = new StringBuilder();
+        CompletableFuture<String> result = new CompletableFuture<>();
+        EventSources.createFactory(client, options).newEventSource(request, new EventSourceListener() {
+            @Override public void onOpen(EventSource source, Response response) { order.append("open "); }
+            @Override public void onEvent(EventSource source, String id, String type, String data) {
+                order.append(data).append(' ');
+            }
+            @Override public void onReconnecting(EventSource source, SseEvent.Reconnecting event) {
+                order.append("retry ").append(event.getAttempt()).append(' ');
+            }
+            @Override public void onClosed(EventSource source) {
+                order.append("closed ").append(source.getMetrics().getReconnectCount())
+                        .append('/').append(source.getMetrics().getEventCount());
+                result.complete(order.toString());
+            }
+            @Override public void onFailure(EventSource source, Throwable t, Response response) {
+                result.completeExceptionally(t);
+            }
+        });
+        assertEquals("open test retry 1 open test closed 1/2", result.get(4, TimeUnit.SECONDS));
+        assertEquals(2, calls.get());
     }
 
     @Test

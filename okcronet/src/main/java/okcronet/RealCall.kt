@@ -60,6 +60,10 @@ internal class RealCall(
     @Volatile
     internal var streamReadJob: Job? = null
 
+    // Interceptors can change the method or call proceed() more than once before any response.
+    @Volatile
+    internal var hasNonGetExchange = false
+
     @Volatile
     override var isExecuted = false
         private set

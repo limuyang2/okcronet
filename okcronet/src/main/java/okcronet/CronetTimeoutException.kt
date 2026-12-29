@@ -27,7 +27,7 @@ import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
 
 enum class TimeoutPhase {
-    CALL, RESPONSE_HEADERS, READ, WRITE, FIRST_EVENT, UNKNOWN
+    CALL, RESPONSE_HEADERS, READ, WRITE, FIRST_EVENT, UNKNOWN, SSE_SESSION
 }
 
 class CronetTimeoutException(
