@@ -76,7 +76,9 @@ private val BROWSER_COMPATIBLE_DATE_FORMATS =
     arrayOfNulls<DateFormat>(BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.size)
 
 /** Returns the date for this string, or null if the value couldn't be parsed. */
-internal fun String.toHttpDateOrNull(): Date? {
+internal fun String.toHttpDateOrNull(): Date? = toHttpDateOrNull(strict = false)
+
+internal fun String.toHttpDateOrNull(strict: Boolean): Date? {
     if (isEmpty()) return null
 
     val position = ParsePosition(0)
@@ -98,13 +100,10 @@ internal fun String.toHttpDateOrNull(): Date? {
                 BROWSER_COMPATIBLE_DATE_FORMATS[i] = format
             }
             position.index = 0
-            result = format.parse(this, position)
-            if (position.index != 0) {
-                // Something was parsed. It's possible the entire string was not consumed but we ignore
-                // that. If any of the BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS ended in "'GMT'" we'd have
-                // to also check that position.getIndex() == value.length() otherwise parsing might have
-                // terminated early, ignoring things like "+01:00". Leaving this as != 0 means that any
-                // trailing junk is ignored.
+            val parser = if (strict) (format.clone() as DateFormat).apply { isLenient = false } else format
+            result = parser.parse(this, position)
+            if (position.index != 0 && (!strict || position.index == length)) {
+                // Only legacy header and cookie parsing tolerates trailing text.
                 return result
             }
         }

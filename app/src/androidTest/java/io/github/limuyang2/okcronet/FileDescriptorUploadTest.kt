@@ -14,7 +14,7 @@ import okcronet.Callback
 import okcronet.CronetClient
 import okcronet.CronetTimeoutException
 import okcronet.Dispatcher
-import okcronet.coroutines.executeAsync
+import okcronet.coroutines.awaitResponse
 import okcronet.http.ForwardingRequestBody
 import okcronet.http.MultipartBody
 import okcronet.http.Request
@@ -162,7 +162,7 @@ class FileDescriptorUploadTest {
                 val call = client.newCall(Request.Builder().url("https://example.com/").post(nested(body)).build())
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     cancel()
-                    call.executeAsync()
+                    call.awaitResponse()
                 }
                 assertFalse(call.isExecuted)
                 assertTrue(call.isCanceled)

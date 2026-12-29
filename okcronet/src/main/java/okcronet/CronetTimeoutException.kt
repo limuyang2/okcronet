@@ -26,7 +26,18 @@ package okcronet
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
 
-class CronetTimeoutException(message: String = "Time out") : InterruptedIOException(message)
+enum class TimeoutPhase {
+    CALL, RESPONSE_HEADERS, READ, WRITE, FIRST_EVENT, UNKNOWN, SSE_SESSION
+}
+
+class CronetTimeoutException(
+    message: String = "Time out",
+    val phase: TimeoutPhase
+) : InterruptedIOException(message) {
+    // Retain the original Kotlin default-argument bridge as well as both Java constructors.
+    @JvmOverloads
+    constructor(message: String = "Time out") : this(message, TimeoutPhase.UNKNOWN)
+}
 
 internal fun remainingNanos(timeoutMillis: Long, deadlineNanos: Long?, since: Long = System.nanoTime()): Long {
     val now = System.nanoTime()

@@ -30,7 +30,9 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.lang.reflect.Modifier
 import java.net.URL
+import kotlin.coroutines.Continuation
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -53,7 +55,7 @@ class ExecuteAsyncTest {
             val body = CountingBody()
             val response = response(body, code)
             val call = call { response }
-            val result = async { call.executeAsync() }
+            val result = async { call.awaitResponse() }
             runCurrent()
             tasks.removeFirst().run()
             result.await().use {
@@ -67,11 +69,37 @@ class ExecuteAsyncTest {
     }
 
     @Test
+    fun deprecatedExecuteAsyncDelegatesToAwaitResponse() = runTest {
+        val body = CountingBody()
+        val response = response(body, 200)
+        val call = call { response }
+        @Suppress("DEPRECATION")
+        val result = async { call.executeAsync() }
+        runCurrent()
+        tasks.removeFirst().run()
+        result.await().use {
+            assertSame(response, it)
+            assertEquals(0, body.closes)
+        }
+        assertEquals(1, body.closes)
+    }
+
+    @Test
+    fun deprecatedExecuteAsyncKeepsBinaryFacadeSignature() {
+        val facade = Class.forName("okcronet.coroutines.ExecuteAsyncKt")
+        val method = facade.getDeclaredMethod("executeAsync", Call::class.java, Continuation::class.java)
+        assertTrue(Modifier.isPublic(method.modifiers))
+        assertTrue(Modifier.isStatic(method.modifiers))
+        assertTrue(Modifier.isFinal(method.modifiers))
+        assertEquals(Any::class.java, method.returnType)
+    }
+
+    @Test
     fun preCanceledCoroutineCancelsUnusedCallWithoutEnqueueing() = runTest {
         val call = call { error("unexpected execution") }
         val job = launch {
             cancel()
-            call.executeAsync()
+            call.awaitResponse()
         }
         job.join()
         assertTrue(job.isCancelled)
@@ -85,8 +113,8 @@ class ExecuteAsyncTest {
     fun cancellationRemovesQueuedCallAndToleratesLateFailureFromRunningCall() = runTest {
         val running = call { error("canceled") }
         val queued = call { error("canceled") }
-        val first = launch { running.executeAsync() }
-        val second = launch { queued.executeAsync() }
+        val first = launch { running.awaitResponse() }
+        val second = launch { queued.awaitResponse() }
         runCurrent()
         assertEquals(1, dispatcher.queuedCallsCount())
         second.cancelAndJoin()
@@ -107,7 +135,7 @@ class ExecuteAsyncTest {
         for (body in listOf(null, CountingBody(), CountingBody(IOException("close")))) {
             val call = PendingCall(call { error("unexpected request") })
             val result = launch(StandardTestDispatcher(testScheduler)) {
-                call.executeAsync()
+                call.awaitResponse()
                 error("response delivered")
             }
             runCurrent()
@@ -127,7 +155,7 @@ class ExecuteAsyncTest {
     fun cancellationBeforeLateResponseClosesItOnce() = runTest {
         val body = CountingBody()
         val call = PendingCall(call { error("unexpected request") })
-        val job = launch(start = CoroutineStart.UNDISPATCHED) { call.executeAsync() }
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { call.awaitResponse() }
         job.cancelAndJoin()
         call.respond(response(body))
         assertEquals(1, body.closes)
@@ -138,7 +166,7 @@ class ExecuteAsyncTest {
     fun ioFailureTimeoutAndExternalCancellationReachTheAwaiter() = runTest {
         val failure = IOException("network")
         val failed = call { throw failure }
-        val result = async { runCatching { failed.executeAsync() } }
+        val result = async { runCatching { failed.awaitResponse() } }
         runCurrent()
         tasks.removeFirst().run()
         val network = result.await().exceptionOrNull()
@@ -147,14 +175,14 @@ class ExecuteAsyncTest {
 
         val timed = call { error("expired") }
         timed.timeout().deadlineNanoTime(System.nanoTime() - 1)
-        val timeout = async { runCatching { timed.executeAsync() } }
+        val timeout = async { runCatching { timed.awaitResponse() } }
         runCurrent()
         tasks.removeFirstOrNull()?.run()
         assertTrue(timeout.await().exceptionOrNull() is CronetTimeoutException)
         assertTrue(timed.isCanceled)
 
         val canceled = call { error("canceled") }
-        val external = async { runCatching { canceled.executeAsync() } }
+        val external = async { runCatching { canceled.awaitResponse() } }
         runCurrent()
         canceled.cancel()
         tasks.removeFirst().run()
@@ -166,9 +194,9 @@ class ExecuteAsyncTest {
     @Test
     fun repeatedExecutionFailsBeforeRegisteringCancellation() = runTest {
         val call = call { response(CountingBody()) }
-        val result = async { call.executeAsync() }
+        val result = async { call.awaitResponse() }
         runCurrent()
-        val failure = runCatching { call.executeAsync() }.exceptionOrNull()
+        val failure = runCatching { call.awaitResponse() }.exceptionOrNull()
         assertTrue(failure is IllegalStateException)
         assertEquals("Already Executed", failure?.message)
         assertEquals(0, call.cancels)
@@ -180,7 +208,7 @@ class ExecuteAsyncTest {
     fun executorRejectionPropagatesAsIoFailure() = runTest {
         val rejected = Dispatcher(Executors.newSingleThreadExecutor().apply { shutdown() })
         val call = call(rejected) { error("rejected") }
-        val error = runCatching { call.executeAsync() }.exceptionOrNull()
+        val error = runCatching { call.awaitResponse() }.exceptionOrNull()
         assertTrue(error is IOException)
         assertTrue(generateSequence(error) { it.cause }.any { it is RejectedExecutionException })
         assertEquals(1, call.failures)
@@ -194,7 +222,7 @@ class ExecuteAsyncTest {
             val call = call { response(body) }
             supervisorScope {
                 val result = async(Dispatchers.Unconfined) {
-                    call.executeAsync().use { throw failure }
+                    call.awaitResponse().use { throw failure }
                 }
                 tasks.removeFirst().run()
                 val error = runCatching { result.await() }.exceptionOrNull()

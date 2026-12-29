@@ -104,21 +104,26 @@ open class SourceCallback(
             while (!future.isDone) {
                 val limit = if (supplied) readTimeoutMillis else writeTimeoutMillis
                 val wait = remainingNanos(limit, deadlineNanos, since)
-                if (wait <= 0L) throw TimeoutException()
+                if (wait <= 0L) {
+                    if (!supplied) throw UploadTimeout()
+                    throw TimeoutException()
+                }
                 changed.awaitNanos(wait)
             }
         }
     }
+
+    private class UploadTimeout : TimeoutException()
 
     internal var progress: TransferProgressDispatcher? = null
     internal var onBodyEnd: (() -> Unit)? = null
     internal var responseLength = -1L
         private set
 
-    val sourceFuture: Future<Source>
-        field = CompletableFutureCompat<Source>()
-    val urlResponseInfoFuture: Future<UrlResponseInfo>
-        field = CompletableFutureCompat<UrlResponseInfo>()
+    private val sourceResult = CompletableFutureCompat<Source>()
+    private val infoResult = CompletableFutureCompat<UrlResponseInfo>()
+    val sourceFuture: Future<Source> get() = sourceResult
+    val urlResponseInfoFuture: Future<UrlResponseInfo> get() = infoResult
 
     /** Available once response headers have been received. */
     val downloadControl: DownloadControl? get() = bodySource
@@ -148,7 +153,8 @@ open class SourceCallback(
             abort(interrupted)
             throw interrupted
         } catch (e: TimeoutException) {
-            val timeout = call?.cancellationException() ?: CronetTimeoutException().apply { initCause(e) }
+            val phase = if (e is UploadTimeout) TimeoutPhase.WRITE else TimeoutPhase.RESPONSE_HEADERS
+            val timeout = call?.cancellationException() ?: CronetTimeoutException(phase = phase).apply { initCause(e) }
             abort(timeout)
             throw timeout
         } catch (e: ExecutionException) {
@@ -279,8 +285,8 @@ open class SourceCallback(
     }
 
     private fun publishFutures(stream: CronetResponseSource, info: UrlResponseInfo) {
-        val hasSource = sourceFuture.complete(stream)
-        val hasInfo = urlResponseInfoFuture.complete(info)
+        val hasSource = sourceResult.complete(stream)
+        val hasInfo = infoResult.complete(info)
         uploadPending?.published()
         if (!hasSource || !hasInfo) stream.cancel(IOException("Response future canceled"))
     }
@@ -349,8 +355,8 @@ open class SourceCallback(
     }
 
     private fun failWaitingConsumers(error: IOException) {
-        if (!sourceFuture.isDone) sourceFuture.completeExceptionally(error)
-        if (!urlResponseInfoFuture.isDone) urlResponseInfoFuture.completeExceptionally(error)
+        if (!sourceResult.isDone) sourceResult.completeExceptionally(error)
+        if (!infoResult.isDone) infoResult.completeExceptionally(error)
         uploadPending?.published()
         cookieSave?.let {
             it.cancel(true)

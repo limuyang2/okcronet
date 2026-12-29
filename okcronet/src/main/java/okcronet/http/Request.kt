@@ -25,6 +25,7 @@ package okcronet.http
 
 import okcronet.DownloadProgressConfig
 import okcronet.DownloadProgressListener
+import okcronet.ErrorBodyPreview
 import okcronet.UploadProgressListener
 import okcronet.http.HttpUrl.Companion.toHttpUrl
 import okcronet.http.RequestBody.Companion.EMPTY_REQUEST_BODY
@@ -86,6 +87,12 @@ class Request private constructor(
     fun <T> tag(type: Class<out T>): T? = tag(type.kotlin)
 
     fun newBuilder(): Builder = Builder(this)
+
+    /** Let logging interceptors skip body previews even for known-length line and byte streams. */
+    internal fun streaming(): Request =
+        Request(url, method, headers, body, priority, disableCache, tags + (Streaming::class to Streaming))
+
+    internal object Streaming
 
     internal fun redirect(code: Int, location: String): Request {
         val target = url.resolve(location) ?: throw ProtocolException("Invalid redirect URL")
@@ -229,6 +236,15 @@ class Request private constructor(
         fun head() = method("HEAD", null)
 
         fun post(body: RequestBody) = method("POST", body)
+
+        /** Opt in to a bounded preview on HTTP status failures. Zero bytes disables it. */
+        @JvmOverloads
+        fun errorBodyPreview(maxBytes: Int, timeoutMillis: Long = 1000): Builder {
+            require(maxBytes >= 0) { "maxBytes must be non-negative" }
+            require(timeoutMillis > 0) { "timeoutMillis must be positive" }
+            val preview = if (maxBytes == 0) null else ErrorBodyPreview(maxBytes, timeoutMillis)
+            return tag(ErrorBodyPreview::class, preview)
+        }
 
         /**
          * Observe request-body bytes on the main thread, coalescing updates over 100 ms.

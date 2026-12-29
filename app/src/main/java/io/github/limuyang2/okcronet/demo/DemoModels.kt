@@ -1,11 +1,13 @@
 package io.github.limuyang2.okcronet.demo
 
+import okcronet.sse.SseMetrics
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 enum class DemoTab(val label: String) {
     Request("请求"),
+    Events("SSE"),
     Transfer("传输"),
     Logs("日志"),
 }
@@ -86,6 +88,24 @@ data class RequestUiState(
     val responseBody: String = "",
     val errorMessage: String? = null,
 )
+
+data class EventStreamUiState(
+    val url: String = "",
+    val post: Boolean = false,
+    val body: String = """{"stream":true}""",
+    val autoReconnect: Boolean = false,
+    val reconnectAttempt: Int? = null,
+    val reconnectDelayMillis: Long? = null,
+    val status: TransferStatus = TransferStatus.Idle,
+    val metrics: SseMetrics? = null,
+    val elapsedMillis: Long = 0,
+    val commentCount: Long = 0,
+    val retryMillis: Long? = null,
+    val messages: List<String> = emptyList(),
+    val errorMessage: String? = null,
+) {
+    val eventCount: Long get() = metrics?.eventCount ?: 0
+}
 
 data class DownloadUiState(
     val url: String = DefaultDownloadUrl,

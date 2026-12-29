@@ -1,7 +1,11 @@
 package okcronet.upload
 
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import okcronet.CronetClient
 import okcronet.CronetTimeoutException
+import okcronet.Interceptor
+import okcronet.TimeoutPhase
 import okcronet.download.FakeRequest
 import okcronet.download.Info
 import okcronet.download.TestEngine
@@ -11,6 +15,9 @@ import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody
 import okcronet.http.RequestBody.Companion.toRequestBody
+import okcronet.http.ResponseBody
+import okcronet.sse.EventSourceOptions
+import okcronet.sse.eventSourceFlow
 import okio.BufferedSink
 import org.chromium.net.UploadDataSink
 import org.junit.Assert.assertEquals
@@ -20,6 +27,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -215,10 +223,12 @@ class CallUploadTest {
             for (async in listOf(false, true)) {
                 val request = builder.post("a".toRequestBody()).build()
                 val call = client.newCall(request)
-                assertThrows(CronetTimeoutException::class.java) { call.executeOrEnqueue(async) }
+                val write = assertThrows(CronetTimeoutException::class.java) { call.executeOrEnqueue(async) }
+                assertEquals(TimeoutPhase.WRITE, write.phase)
                 assertFalse(call.isCanceled)
                 val shortCall = limited.newCall(request)
-                assertThrows(CronetTimeoutException::class.java) { shortCall.executeOrEnqueue(async) }
+                val total = assertThrows(CronetTimeoutException::class.java) { shortCall.executeOrEnqueue(async) }
+                assertEquals(TimeoutPhase.CALL, total.phase)
                 assertTrue(shortCall.isCanceled)
             }
         }
@@ -250,6 +260,7 @@ class CallUploadTest {
                 val call = client.newCall(builder.post(uploadBody).build())
                 val error = assertThrows(CronetTimeoutException::class.java) { call.executeOrEnqueue(async) }
                 assertEquals("Upload timed out", error.message)
+                assertEquals(TimeoutPhase.WRITE, error.phase)
                 assertFalse(call.isCanceled)
             }
         }
@@ -408,6 +419,123 @@ class CallUploadTest {
             assertTrue(read.get(2, TimeUnit.SECONDS) is IOException)
         } finally {
             call.cancel()
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun earlyStreamRejectionReleasesThePendingUploadEvenWithoutAWriteTimeout() {
+        checkEarlyStreamResponse(401)
+    }
+
+    @Test
+    fun earlyNoContentCompletesTheStreamAndReleasesThePendingUpload() {
+        checkEarlyStreamResponse(204)
+    }
+
+    @Test
+    fun sseIdleTimeoutReleasesThePendingUploadAfterResponseHeaders() {
+        checkEarlyStreamResponse(200)
+    }
+
+    @Test
+    fun interceptorClosingAndReplacingResponseReleasesPendingUpload() {
+        for (async in listOf(false, true)) {
+            checkEarlyStreamResponse(401, async = async) { chain ->
+                chain.proceed(chain.request()).use { it.newBuilder().body(ResponseBody.EMPTY).build() }
+            }
+        }
+    }
+
+    @Test
+    fun interceptorRetryDoesNotOrphanTheFirstUpload() {
+        checkEarlyStreamResponse(204) { chain ->
+            chain.proceed(chain.request()).close()
+            chain.proceed(chain.request().newBuilder().get().removeHeader("Content-Type").build())
+        }
+    }
+
+    @Test
+    fun firstEventTimeoutReleasesPendingUpload() {
+        checkEarlyStreamResponse(200, timeoutPhase = TimeoutPhase.FIRST_EVENT)
+    }
+
+    private fun checkEarlyStreamResponse(
+        status: Int,
+        timeoutPhase: TimeoutPhase = TimeoutPhase.READ,
+        async: Boolean? = null,
+        interceptor: Interceptor? = null
+    ) {
+        val writing = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val read = CompletableFuture<Exception?>()
+        val body = object : RequestBody() {
+            override fun contentType() = null
+            override fun length() = -1L
+            override fun writeTo(sink: BufferedSink) {
+                writing.countDown()
+                try {
+                    release.await(5, TimeUnit.SECONDS)
+                } finally {
+                    stopped.countDown()
+                }
+            }
+        }
+        val engine = TestEngine { callback ->
+            if (method == "GET") return@TestEngine FakeRequest(callback, byteArrayOf(), Info(status = 204))
+            val provider = checkNotNull(upload)
+            val headers = mapOf("Content-Type" to listOf("text/event-stream"))
+            object : FakeRequest(callback, byteArrayOf(), Info(headers, status)) {
+                override fun read(target: ByteBuffer) = Unit
+
+                override fun start() {
+                    CompletableFuture.runAsync {
+                        val sink = Sink()
+                        provider.read(sink, ByteBuffer.allocate(1))
+                        read.complete(sink.error)
+                    }
+                    check(writing.await(2, TimeUnit.SECONDS))
+                    super.start()
+                }
+
+                override fun cancel() {
+                    provider.close()
+                    super.cancel()
+                }
+            }
+        }
+        val clientBuilder = CronetClient.Builder(engine).setWriteTimeoutMillis(0)
+        if (interceptor != null) clientBuilder.addInterceptor(interceptor)
+        val client = clientBuilder.build()
+        try {
+            val options = EventSourceOptions.Builder().apply {
+                if (timeoutPhase == TimeoutPhase.READ) idleTimeoutMillis(100)
+                else firstEventTimeoutMillis(100)
+            }.build()
+            val request = builder.post(body).build()
+            when {
+                async != null -> client.newCall(request).executeOrEnqueue(async).use {
+                    assertEquals(status, it.code)
+                    assertFalse(it.body!!.source().request(1))
+                }
+                status == 200 -> {
+                    val failure = assertThrows(CronetTimeoutException::class.java) {
+                        runBlocking { client.eventSourceFlow(request, options).toList() }
+                    }
+                    assertEquals(timeoutPhase, failure.phase)
+                }
+                status == 204 -> assertTrue(runBlocking { client.eventSourceFlow(request, options).toList() }.isEmpty())
+                else -> {
+                    val failure = assertThrows(ProtocolException::class.java) {
+                        runBlocking { client.eventSourceFlow(request, options).toList() }
+                    }
+                    assertTrue(failure.message!!.contains("401"))
+                }
+            }
+            assertTrue("writer released", stopped.await(1, TimeUnit.SECONDS))
+            assertTrue(read.get(1, TimeUnit.SECONDS) is IOException)
+        } finally {
             release.countDown()
         }
     }

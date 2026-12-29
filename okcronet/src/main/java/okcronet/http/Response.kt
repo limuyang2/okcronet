@@ -29,6 +29,7 @@ import okio.Buffer
 import org.chromium.net.UrlResponseInfo
 import java.io.Closeable
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * @author 李沐阳
@@ -92,6 +93,19 @@ class Response internal constructor(
 
     /** Returns all values for [name] in response order. */
     fun headers(name: String): List<String> = headers.values(name)
+
+    /** Server-requested delay, clamped to zero for past dates. Null for missing or invalid values. */
+    @JvmOverloads
+    fun retryAfterMillis(nowMillis: Long = System.currentTimeMillis()): Long? {
+        val value = headers("Retry-After").singleOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (value.all { it in '0'..'9' }) {
+            return TimeUnit.SECONDS.toMillis(value.toLongOrNull() ?: Long.MAX_VALUE)
+        }
+        val target = value.toHttpDateOrNull(strict = true)?.time ?: return null
+        if (target <= nowMillis) return 0
+        val delay = target - nowMillis
+        return if (delay < 0) Long.MAX_VALUE else delay
+    }
 
     /**
      * Returns {@code true} if the response came from the cache, including requests that were

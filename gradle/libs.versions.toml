@@ -1,6 +1,7 @@
 [versions]
 agp = "9.5.3"
 kotlin = "2.5.0"
+kotlinLibraryStdlib = "2.3.21"
 compose = "1.13.1"
 composeMaterial3 = "1.5.0"
 composeMaterialIcons = "1.7.8"
@@ -16,6 +17,7 @@ testRunner = "1.7.0"
 okioVersion = "3.19.0"
 
 [libraries]
+kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlinLibraryStdlib" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }

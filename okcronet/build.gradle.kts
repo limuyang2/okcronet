@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.util.Properties
@@ -23,12 +24,18 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_21
-        targetCompatibility = JavaVersion.VERSION_21
+        // Public inline tag helpers are copied into the consumer's bytecode.
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
     }
 
     kotlin {
         jvmToolchain(21)
+        // Kotlin 2.2 consumers can read 2.3 metadata. Keep the published stdlib aligned.
+        compilerOptions {
+            languageVersion.set(KotlinVersion.KOTLIN_2_3)
+            apiVersion.set(KotlinVersion.KOTLIN_2_3)
+        }
     }
 
     publishing {
@@ -41,17 +48,20 @@ android {
 }
 
 dependencies {
+    api(libs.kotlin.stdlib)
+    api(libs.kotlinx.coroutines.core)
     implementation(libs.annotation)
-    implementation(libs.squareup.okio)
+    api(libs.squareup.okio)
 
     compileOnly(libs.cronet.api)
     testImplementation(libs.cronet.api)
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 //---------- maven upload info -----------------------------------
 
-val versionName = "2.0.1"
+val versionName = "2.1.0"
 
 var signingKeyId = ""//签名的密钥后8位
 var signingPassword = ""//签名设置的密码

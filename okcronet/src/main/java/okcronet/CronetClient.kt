@@ -32,6 +32,7 @@ import org.chromium.net.RequestFinishedInfo
 import java.util.Collections
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
+import kotlin.reflect.KClass
 
 /**
  * @author 李沐阳
@@ -65,10 +66,25 @@ class CronetClient private constructor(
     /** Copies the configuration, sharing the engine and, by default, the dispatcher and cancelAll(). */
     fun newBuilder(): Builder = Builder(this)
 
-    /** Cancels queued calls, running calls and open downloads on the shared dispatcher. */
+    /** Cancels queued and running calls, open downloads and SSE subscriptions, including backoff. */
     fun cancelAll() {
         dispatcher.cancelAll()
     }
+
+    /** Cancels calls with an equal untyped Request.Builder.tag on this dispatcher. */
+    fun cancelAll(tag: Any) {
+        dispatcher.cancelMatching { it.tag() == tag }
+    }
+
+    /** Cancels calls carrying the given tag key, regardless of the value. */
+    fun cancelAllByType(type: KClass<*>) {
+        dispatcher.cancelMatching { type in it.tags }
+    }
+
+    fun cancelAllByType(type: Class<*>) = cancelAllByType(type.kotlin)
+
+    @JvmName("cancelAllByType")
+    inline fun <reified T : Any> cancelAll() = cancelAllByType(T::class)
 
     class Builder(private val cronetEngine: CronetEngine) {
         private var readTimeoutMillis: Long = 5_000L

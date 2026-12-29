@@ -25,4 +25,3 @@ dependencyResolutionManagement {
 rootProject.name = "okcronet"
 include(":app")
 include(":okcronet")
-include(":okcronet-coroutines")

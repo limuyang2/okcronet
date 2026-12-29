@@ -8,6 +8,7 @@ import io.github.limuyang2.okcronet.LogInterceptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,10 @@ import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody.Companion.toRequestBody
+import okcronet.sse.EventSourceOptions
+import okcronet.sse.SseEvent
+import okcronet.sse.SseReconnectPolicy
+import okcronet.sse.eventSourceSessionFlow
 import org.chromium.net.RequestFinishedInfo
 import java.io.File
 import java.util.Date
@@ -36,6 +41,13 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _requestState = MutableStateFlow(RequestUiState())
     val requestState: StateFlow<RequestUiState> = _requestState.asStateFlow()
+
+    private val _events = MutableStateFlow(EventStreamUiState())
+    val events = _events.asStateFlow()
+    private var eventJob: Job? = null
+    private val eventClient = CronetClient.Builder(cronetEngine)
+        .addInterceptor(LogInterceptor(previewByteLimit = 0, onCaptured = ::appendLog))
+        .build()
 
     private val _downloadState = MutableStateFlow(DownloadUiState())
     val downloadState: StateFlow<DownloadUiState> = _downloadState.asStateFlow()
@@ -185,7 +197,7 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
                 call.execute().use { response ->
                     val bodyText = response.body?.string().orEmpty()
                     val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
-                    val headers = response.headers.map { HeaderPair(it.first, it.second) }
+                    val headers = LogInterceptor.logHeaders(response.headers)
 
                     if (requestSeq.get() != token) return@use
                     _requestState.update { state ->
@@ -509,6 +521,81 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun editEvents(url: String, post: Boolean, body: String, autoReconnect: Boolean = false) {
+        _events.update {
+            it.copy(url = url, post = post, body = body, autoReconnect = autoReconnect && !post, errorMessage = null)
+        }
+    }
+
+    fun startEvents() {
+        if (eventJob?.isActive == true) return
+        val config = _events.value
+        _events.value = EventStreamUiState(
+            config.url, config.post, config.body, config.autoReconnect, status = TransferStatus.Running
+        )
+        eventJob = viewModelScope.launch {
+            val start = System.nanoTime()
+            val timer = launch {
+                while (true) {
+                    delay(1000)
+                    _events.update { it.copy(elapsedMillis = (System.nanoTime() - start) / 1_000_000) }
+                }
+            }
+            try {
+                val builder = Request.Builder().url(config.url.trim())
+                if (config.post) builder.post(config.body.toRequestBody(JSON_MEDIA_TYPE))
+                val options = EventSourceOptions.Builder()
+                if (config.autoReconnect && !config.post) {
+                    options.reconnectPolicy(SseReconnectPolicy.Builder().build())
+                }
+                eventClient.eventSourceSessionFlow(builder.build(), options.build()).collect { event ->
+                    _events.update { it.withEvent(event) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.update {
+                    it.copy(
+                        status = TransferStatus.Failed,
+                        elapsedMillis = (System.nanoTime() - start) / 1_000_000,
+                        errorMessage = e.message ?: e.javaClass.simpleName
+                    )
+                }
+            } finally {
+                timer.cancel()
+            }
+        }
+    }
+
+    private fun EventStreamUiState.withEvent(event: SseEvent): EventStreamUiState {
+        val current = copy(metrics = event.metrics, elapsedMillis = event.metrics.durationMillis)
+        return when (event) {
+            is SseEvent.Open -> current.copy(reconnectAttempt = null, reconnectDelayMillis = null)
+            is SseEvent.Reconnecting -> current.copy(
+                reconnectAttempt = event.attempt, reconnectDelayMillis = event.delayMillis
+            )
+            is SseEvent.Closed -> current.copy(status = TransferStatus.Completed)
+            is SseEvent.Comment -> current.copy(commentCount = commentCount + 1)
+            is SseEvent.Retry -> current.copy(retryMillis = event.retryMillis)
+            is SseEvent.Message -> {
+                val message = buildString {
+                    append(event.type?.take(80) ?: "message")
+                    event.id?.let { append("  ·  ").append(it.take(80)) }
+                    appendLine()
+                    append(event.data.take(2048))
+                    if (event.data.length > 2048) append("…")
+                }
+                current.copy(messages = (listOf(message) + messages).take(MAX_LOG_ENTRIES))
+            }
+        }
+    }
+
+    fun stopEvents() {
+        if (_events.value.status != TransferStatus.Running) return
+        eventJob?.cancel()
+        _events.update { it.copy(status = TransferStatus.Canceled) }
+    }
+
     fun clearLogs() {
         _logs.value = emptyList()
     }
@@ -545,6 +632,7 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         cancelRequest()
+        stopEvents()
         cancelDownload()
         cancelUpload()
         metricsExecutor.shutdownNow()

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Stream
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -41,6 +42,7 @@ import io.github.limuyang2.okcronet.demo.DemoTab
 import io.github.limuyang2.okcronet.demo.DemoViewModel
 import io.github.limuyang2.okcronet.demo.DownloadPreset
 import io.github.limuyang2.okcronet.demo.DownloadUiState
+import io.github.limuyang2.okcronet.demo.EventStreamUiState
 import io.github.limuyang2.okcronet.demo.HttpMethod
 import io.github.limuyang2.okcronet.demo.RequestLogEntry
 import io.github.limuyang2.okcronet.demo.RequestPreset
@@ -48,6 +50,7 @@ import io.github.limuyang2.okcronet.demo.RequestUiState
 import io.github.limuyang2.okcronet.demo.UploadMode
 import io.github.limuyang2.okcronet.demo.UploadUiState
 import io.github.limuyang2.okcronet.ui.components.StatusPill
+import io.github.limuyang2.okcronet.ui.screens.EventStreamScreen
 import io.github.limuyang2.okcronet.ui.screens.LogsScreen
 import io.github.limuyang2.okcronet.ui.screens.RequestScreen
 import io.github.limuyang2.okcronet.ui.screens.TransferScreen
@@ -58,6 +61,7 @@ fun OkCronetDemoApp(
     viewModel: DemoViewModel = viewModel(),
 ) {
     val requestState by viewModel.requestState.collectAsStateWithLifecycle()
+    val events by viewModel.events.collectAsStateWithLifecycle()
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val uploadState by viewModel.uploadState.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
@@ -65,6 +69,10 @@ fun OkCronetDemoApp(
     OkCronetDemoContent(
         cronetVersion = viewModel.cronetVersion,
         requestState = requestState,
+        events = events,
+        onEditEvents = viewModel::editEvents,
+        onStartEvents = viewModel::startEvents,
+        onStopEvents = viewModel::stopEvents,
         downloadState = downloadState,
         uploadState = uploadState,
         logs = logs,
@@ -95,6 +103,10 @@ fun OkCronetDemoApp(
 fun OkCronetDemoContent(
     cronetVersion: String,
     requestState: RequestUiState,
+    events: EventStreamUiState,
+    onEditEvents: (String, Boolean, String, Boolean) -> Unit,
+    onStartEvents: () -> Unit,
+    onStopEvents: () -> Unit,
     downloadState: DownloadUiState,
     uploadState: UploadUiState,
     logs: List<RequestLogEntry>,
@@ -160,6 +172,7 @@ fun OkCronetDemoContent(
                 DemoTab.entries.forEach { tab ->
                     val icon = when (tab) {
                         DemoTab.Request -> Icons.Rounded.Public
+                        DemoTab.Events -> Icons.Rounded.Stream
                         DemoTab.Transfer -> Icons.Rounded.SwapVert
                         DemoTab.Logs -> Icons.AutoMirrored.Rounded.ReceiptLong
                     }
@@ -207,6 +220,8 @@ fun OkCronetDemoContent(
                     onCancelClick = onCancelRequest,
                 )
 
+                DemoTab.Events -> EventStreamScreen(events, onEditEvents, onStartEvents, onStopEvents)
+
                 DemoTab.Transfer -> TransferScreen(
                     downloadState = downloadState,
                     uploadState = uploadState,
@@ -238,6 +253,10 @@ private fun OkCronetDemoAppPreview() {
         OkCronetDemoContent(
             cronetVersion = "Cronet/134.0.6998.135@bundled",
             requestState = RequestUiState(),
+            events = EventStreamUiState(),
+            onEditEvents = { _, _, _, _ -> },
+            onStartEvents = {},
+            onStopEvents = {},
             downloadState = DownloadUiState(),
             uploadState = UploadUiState(),
             logs = emptyList(),

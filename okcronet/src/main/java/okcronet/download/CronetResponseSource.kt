@@ -26,6 +26,7 @@ package okcronet.download
 import okcronet.CronetTimeoutException
 import okcronet.DownloadControl
 import okcronet.RealCall
+import okcronet.TimeoutPhase
 import okcronet.transfer.TransferProgressDispatcher
 import okio.Buffer
 import okio.Source
@@ -162,7 +163,7 @@ internal class CronetResponseSource(
                 if (closed) throw IOException("Response source closed")
                 if (Thread.currentThread().isInterrupted) throw InterruptedIOException("interrupted")
                 if (timeout.hasDeadline() && timeout.deadlineNanoTime() - System.nanoTime() <= 0L) {
-                    throw CronetTimeoutException()
+                    throw CronetTimeoutException(phase = TimeoutPhase.READ)
                 }
                 val current = front
                 if (!isPaused && current != null && current.hasRemaining()) {
@@ -238,7 +239,7 @@ internal class CronetResponseSource(
     }
 
     private fun awaitData(now: Long, idleNanos: Long) {
-        if (idleNanos <= 0L) throw CronetTimeoutException()
+        if (idleNanos <= 0L) throw CronetTimeoutException(phase = TimeoutPhase.READ)
         val deadline = if (timeout.hasDeadline()) timeout.deadlineNanoTime() - now else Long.MAX_VALUE
         try {
             changed.awaitNanos(minOf(idleNanos, deadline))

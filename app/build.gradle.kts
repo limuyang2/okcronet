@@ -67,7 +67,6 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
-    implementation(libs.squareup.okio)
     implementation(project(":okcronet"))
     implementation(libs.cronet.api)
     implementation(libs.cronet.bundled)
@@ -76,5 +75,4 @@ dependencies {
     // Kept for library-level FileDescriptorUploadTest and opt-in uploadTest loopback suite.
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(project(":okcronet-coroutines"))
 }
