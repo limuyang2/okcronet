@@ -25,6 +25,7 @@ import okcronet.throwHttpStatus
 import java.io.IOException
 import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.milliseconds
 
 /** One collection or listener. Only cancel() can run concurrently with the session loop. */
 internal class SseSession(
@@ -70,7 +71,7 @@ internal class SseSession(
                     if (options.sessionTimeoutMillis == 0L) {
                         runAttempts(first, deliver)
                     } else {
-                        withTimeoutOrNull(options.sessionTimeoutMillis) { runAttempts(first, deliver) }
+                        withTimeoutOrNull(options.sessionTimeoutMillis.milliseconds) { runAttempts(first, deliver) }
                             ?: throw CronetTimeoutException("SSE session timed out", TimeoutPhase.SSE_SESSION)
                     }
                 } finally {
@@ -127,7 +128,7 @@ internal class SseSession(
             val attempt = reconnectCount + 1
             val wait = policy.delayMillis(attempt, retryMillis, (failure as? HttpStatusException)?.retryAfterMillis)
             deliver(SseEvent.Reconnecting(attempt, wait, failure, snapshot()))
-            delay(wait)
+            delay(wait.milliseconds)
             currentCoroutineContext().ensureActive()
             reconnectCount = attempt
             call = client.newCall(next)
@@ -217,7 +218,7 @@ private suspend fun Call.readBeforeFirstEvent(
     checkStreamActive()
     val remaining = timeoutMillis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - opened)
     var frame: Frame? = null
-    val completed = withTimeoutOrNull(remaining) {
+    val completed = withTimeoutOrNull(remaining.milliseconds) {
         try {
             frame = readStreamItem(reader::nextFrame)
             true
