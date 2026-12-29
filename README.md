@@ -25,7 +25,7 @@ For answers about `okhttp`'s support for HTTP3/QUIC, you can view this [issues](
 You need to reference both the OkCronet library and the Cronet library.
 ## okcronet Library:
 ```
-implementation("io.github.limuyang2:okcronet:2.0.0")
+implementation("io.github.limuyang2:okcronet:2.0.1")
 ```
 
 ## Cronet Library:
@@ -117,7 +117,7 @@ val transferClient = client.newBuilder().addInterceptor { chain ->
 The optional module includes the core library and kotlinx-coroutines-core. Supply a Cronet implementation as above.
 
 ```kotlin
-implementation("io.github.limuyang2:okcronet-coroutines:2.0.0")
+implementation("io.github.limuyang2:okcronet-coroutines:2.0.1")
 ```
 
 ```kotlin

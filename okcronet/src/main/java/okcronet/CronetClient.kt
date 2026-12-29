@@ -52,6 +52,7 @@ class CronetClient private constructor(
      */
     val requestFinishedInfoListener: RequestFinishedInfo.Listener?,
     val networkHandle: Long?,
+    val trafficStatsTag: Int?,
     val annotationList: List<Any>?,
     val dispatcher: Dispatcher
 ) : Call.Factory {
@@ -84,6 +85,7 @@ class CronetClient private constructor(
 
         private var requestFinishedInfoListener: RequestFinishedInfo.Listener? = null
         private var networkHandle: Long? = null
+        private var trafficStatsTag: Int? = null
         private var annotationList: MutableList<Any>? = null
 
         internal constructor(client: CronetClient) : this(client.cronetEngine) {
@@ -96,6 +98,7 @@ class CronetClient private constructor(
             interceptors.addAll(client.interceptors)
             requestFinishedInfoListener = client.requestFinishedInfoListener
             networkHandle = client.networkHandle
+            trafficStatsTag = client.trafficStatsTag
             annotationList = client.annotationList?.let { ArrayList(it) }
         }
 
@@ -220,6 +223,20 @@ class CronetClient private constructor(
         }
 
         /**
+         * Sets the [android.net.TrafficStats] tag used to account socket traffic for requests.
+         * Different tags prevent HTTP/2 and QUIC socket sharing. Values in `0xFFFFFF00..0xFFFFFFFF`
+         * are reserved by Android.
+         */
+        fun setTrafficStatsTag(tag: Int): Builder = apply {
+            trafficStatsTag = tag
+        }
+
+        /** Clears any traffic stats tag, including one copied from the parent client. */
+        fun clearTrafficStatsTag(): Builder = apply {
+            trafficStatsTag = null
+        }
+
+        /**
          * Associates the annotation object with this request. May add more than one. Passed through
          * to a [RequestFinishedInfo.Listener], see [RequestFinishedInfo.getAnnotations].
          *
@@ -253,6 +270,7 @@ class CronetClient private constructor(
                 Collections.unmodifiableList(ArrayList(interceptors)).requireNoNulls(),
                 requestFinishedInfoListener,
                 networkHandle,
+                trafficStatsTag,
                 annotationList?.let { Collections.unmodifiableList(ArrayList(it)) },
                 dispatcher
                     ?: callbackExecutorService?.let(::Dispatcher)

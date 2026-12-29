@@ -221,6 +221,7 @@ internal class TestEngine(private val create: Builder.(UrlRequest.Callback) -> U
         val headers = okcronet.http.Headers.Builder()
         var method = ""
         var upload: UploadDataProvider? = null
+        var trafficStatsTag: Int? = null
 
         override fun build() = create(listener)
         override fun addHeader(name: String, value: String) = apply { headers.add(name, value) }
@@ -228,6 +229,7 @@ internal class TestEngine(private val create: Builder.(UrlRequest.Callback) -> U
         override fun disableCache() = this
         override fun setHttpMethod(method: String) = apply { this.method = method }
         override fun setPriority(priority: Int) = this
+        override fun setTrafficStatsTag(tag: Int) = apply { trafficStatsTag = tag }
         override fun setUploadDataProvider(provider: UploadDataProvider, executor: Executor) = apply {
             upload = provider
         }

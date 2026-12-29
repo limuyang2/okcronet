@@ -69,7 +69,12 @@ public class JavaInteropTest {
 
     @Test
     public void threeMethodChainUsesClientTimeoutsAtNetworkInterceptor() throws IOException {
-        CronetClient client = new CronetClient.Builder(engine).setReadTimeoutMillis(123).build();
+        CronetClient client = new CronetClient.Builder(engine)
+                .setReadTimeoutMillis(123)
+                .setTrafficStatsTag(77)
+                .build();
+        assertEquals(Integer.valueOf(77), client.getTrafficStatsTag());
+        assertNull(client.newBuilder().clearTrafficStatsTag().build().getTrafficStatsTag());
         Request request = new Request.Builder().url("https://example.com/").build();
         Call call = client.newCall(request);
         Interceptor.Chain chain = new Interceptor.Chain() {

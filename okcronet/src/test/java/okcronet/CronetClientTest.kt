@@ -1,8 +1,11 @@
 package okcronet
 
 import okcronet.download.FakeRequest
+import okcronet.download.Info
 import okcronet.download.TestEngine
+import okcronet.http.Cookie
 import okcronet.http.CookieJar
+import okcronet.http.HttpUrl
 import okcronet.http.Request
 import org.chromium.net.CronetEngine
 import org.chromium.net.RequestFinishedInfo
@@ -13,6 +16,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 class CronetClientTest {
@@ -29,6 +33,7 @@ class CronetClientTest {
             .setReadTimeoutMillis(10).setWriteTimeoutMillis(20).setCallTimeoutMillis(30)
             .setFollowRedirect(false).setCookieJar(CookieJar.NO_COOKIES)
             .setRequestFinishedInfoListener(listener).bindToNetwork(42)
+            .setTrafficStatsTag(0x1234)
             .addInterceptor(first).addInterceptor(second).addRequestAnnotation("parent")
             .build()
         val builder = parent.newBuilder()
@@ -41,24 +46,28 @@ class CronetClientTest {
         assertSame(CookieJar.NO_COOKIES, copy.cookieJar)
         assertSame(listener, copy.requestFinishedInfoListener)
         assertEquals(42L, copy.networkHandle)
+        assertEquals(0x1234, copy.trafficStatsTag)
         assertSame(parent.dispatcher, copy.dispatcher)
 
         builder.interceptors().reverse()
         val child = builder.addRequestAnnotation("child").build()
         builder.interceptors().removeAt(0)
         builder.interceptors()[0] = second
-        val cleared = builder.clearRequestAnnotations().setCookieJar(null)
+        val cleared = builder.clearRequestAnnotations().clearTrafficStatsTag().setCookieJar(null)
             .setRequestFinishedInfoListener(null).bindToNetwork(CronetEngine.UNBIND_NETWORK_HANDLE).build()
         assertEquals(listOf(second), cleared.interceptors)
         assertNull(cleared.annotationList)
         assertNull(cleared.cookieJar)
         assertNull(cleared.requestFinishedInfoListener)
         assertEquals(CronetEngine.UNBIND_NETWORK_HANDLE, cleared.networkHandle)
+        assertNull(cleared.trafficStatsTag)
         assertEquals(listOf(second, first), child.interceptors)
         assertEquals(listOf("parent", "child"), child.annotationList)
+        assertEquals(0x1234, child.trafficStatsTag)
         for (client in listOf(parent, copy)) {
             assertEquals(listOf(first, second), client.interceptors)
             assertEquals(listOf("parent"), client.annotationList)
+            assertEquals(0x1234, client.trafficStatsTag)
         }
     }
 
@@ -70,6 +79,7 @@ class CronetClientTest {
         assertNull(child.annotationList)
         assertNull(child.requestFinishedInfoListener)
         assertNull(child.networkHandle)
+        assertNull(child.trafficStatsTag)
         val request = Request.Builder().url("https://example.com").build()
         val call = child.newCall(request)
         call.execute().use {
@@ -90,5 +100,43 @@ class CronetClientTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun trafficStatsTagForwardedToEveryHopAndOmittedWhenCleared() {
+        val observedTags = CopyOnWriteArrayList<Int?>()
+        val hopEngine = TestEngine { callback ->
+            observedTags.add(trafficStatsTag)
+            if (url.endsWith("/redirect")) {
+                object : FakeRequest(callback, byteArrayOf(), Info(status = 302, address = url)) {
+                    override fun start() {
+                        callback.onRedirectReceived(this, Info(status = 302, address = url), "https://example.com/final")
+                    }
+                }
+            } else {
+                FakeRequest(callback, byteArrayOf(1), Info(status = 200, address = url))
+            }
+        }
+        val jar = object : CookieJar {
+            override fun save(url: HttpUrl, cookies: List<Cookie>) = Unit
+            override fun load(url: HttpUrl): List<Cookie> = emptyList()
+            override fun loadAll(): List<Cookie> = emptyList()
+            override fun clear() = Unit
+        }
+        val tagged = CronetClient.Builder(hopEngine)
+            .setCookieJar(jar)
+            .setTrafficStatsTag(0x2A)
+            .build()
+        tagged.newCall(Request.Builder().url("https://example.com/redirect").build()).execute().use {
+            assertEquals(200, it.code)
+        }
+        assertEquals(listOf<Int?>(0x2A, 0x2A), observedTags.toList())
+
+        observedTags.clear()
+        val cleared = tagged.newBuilder().clearTrafficStatsTag().build()
+        cleared.newCall(Request.Builder().url("https://example.com/final").build()).execute().use {
+            assertEquals(200, it.code)
+        }
+        assertEquals(listOf<Int?>(null), observedTags.toList())
     }
 }
