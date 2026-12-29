@@ -386,9 +386,9 @@ class Headers private constructor(
             // Make a defensive copy and clean it up.
             val namesAndValues = arrayOfNulls<String>(size * 2)
             var i = 0
-            for ([k, v] in this) {
-                val name = k.trim()
-                val value = v.trim()
+            for (entry in entries) {
+                val name = entry.key.trim()
+                val value = entry.value.trim()
                 checkName(name)
                 checkValue(value, name)
                 namesAndValues[i] = name

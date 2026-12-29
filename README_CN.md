@@ -29,6 +29,8 @@ Google 提供了一个 `okhttp` 到 `Cronet` 的桥接实现 [cronet-transport-f
 implementation("io.github.limuyang2:okcronet:2.1.0")
 ```
 
+2.1.0 核心库使用 Kotlin 2.5.0 工具链构建，生成 Kotlin 2.3 元数据和 JVM 1.8 字节码。已通过 Kotlin Gradle 插件 2.2.10、2.3.20、2.4.21 和 2.5.0 的独立 Android 项目编译验证。Okio 和 kotlinx-coroutines-core 由 okcronet 传递引入。具体配置见[兼容性验证](docs/2.1.0-streaming-plan.md#7-消费者兼容性)。
+
 ## 引入 Cronet 库
 请确保项目仓库已包含 `google()`。
 
@@ -140,6 +142,35 @@ suspend fun fetch(client: CronetClient, request: Request): String? =
 
 每个 Call 只能执行一次。`executeAsync()` 通过 `enqueue()` 发起请求，非 2xx 响应也会正常返回。等待期间取消协程会取消 Call 并关闭尚未交付的响应体，请求超时会抛出 `CronetTimeoutException`。返回后由调用方持有响应，请在 I/O 调度器上执行阻塞读取，并用 `use` 关闭响应。
 
+### 自动关闭响应与 HTTP 错误
+
+`call.executeAsync { response -> ... }` 和 `client.executeAsync(request) { ... }` 在 IO 调度器执行同步转换，所有 HTTP 状态都传给代码块。请在块内读完需要的内容。返回、异常和协程取消时库负责释放正文，取消也会中断阻塞读取。
+
+```kotlin
+import okcronet.CronetClient
+import okcronet.HttpStatusException
+import okcronet.coroutines.awaitString
+import okcronet.coroutines.executeAsync
+import okcronet.http.Request
+
+suspend fun readStatus(client: CronetClient, request: Request): Int =
+    client.executeAsync(request) { it.code }
+
+suspend fun readText(client: CronetClient, request: Request): String {
+    val input = request.newBuilder().errorBodyPreview(4096, 500).build()
+    return try {
+        client.newCall(input).awaitString()
+    } catch (e: HttpStatusException) {
+        println("HTTP ${e.code}, requestId=${e.requestId}, retryAfterMs=${e.retryAfterMillis}")
+        throw e
+    }
+}
+```
+
+`awaitString()`、`awaitBytes()` 和 `awaitByteString()` 将成功正文整体读入内存，每次调用需要新 Call。快捷读取、行流、字节流和 SSE 拒绝的 HTTP 状态会抛出 `HttpStatusException`（继承 `ProtocolException`），提供 `code`、`url`、`headers`、`requestId`（X-Request-ID）和 `retryAfterMillis`。错误正文预览默认关闭。示例按最多 4096 字节、500 毫秒读取，可从 `e.errorBodyPreview` 取得已收到的 ByteString 前缀。
+
+`response.retryAfterMillis()` 支持秒数和 HTTP 日期，过期返回 0，缺失、重复或无效返回 null。`CronetTimeoutException.phase` 标明 `CALL`、`RESPONSE_HEADERS`（含 Cookie 等待）、`READ`、`WRITE`、`FIRST_EVENT` 或 `UNKNOWN`。
+
 ## SSE 事件流
 
 从 2.1.0 起，核心库提供 GET 订阅和 POST 流式响应。传入构建好的 Request，保留方法、请求体和自定义标头，自动禁用缓存并在缺失时设置 `Accept: text/event-stream`。
@@ -189,6 +220,36 @@ EventSource stream = EventSources.createFactory(client).newEventSource(
 
 回调在后台串行执行。成功建立事件流后回调 `onOpen`，正常结束回调 `onClosed`，失败或主动调用 `stream.cancel()` 回调 `onFailure`。回调中的 Response 提供元数据和空正文。
 
+### SSE 生命周期和指标
+
+```kotlin
+import okcronet.CronetClient
+import okcronet.http.Request
+import okcronet.sse.EventSourceOptions
+import okcronet.sse.SseEvent
+import okcronet.sse.eventSourceSessionFlow
+
+suspend fun observe(client: CronetClient, request: Request) {
+    val options = EventSourceOptions.Builder()
+        .firstEventTimeoutMillis(15_000)
+        .idleTimeoutMillis(60_000)
+        .build()
+    client.eventSourceSessionFlow(request, options).collect { event ->
+        when (event) {
+            is SseEvent.Open -> println(event.response.code)
+            is SseEvent.Message -> println(event.data)
+            is SseEvent.Comment -> println(event.comment)
+            is SseEvent.Retry -> println(event.retryMillis)
+            is SseEvent.Closed -> println(event.metrics.eventCount)
+        }
+    }
+}
+```
+
+`Open` 在响应通过校验后发出，包含空正文的响应元数据。注释和合法的 retry 行即时交付，对应回调 API 的 `onComment` 和 `onRetry`。普通 `eventSourceFlow` 只交付数据消息。HTTP 204 只发出 `Closed`，读取错误通过异常传递。首事件超时默认 0，从接受响应头开始计时，包含等待读取名额的时间，心跳和 retry 不会重置期限，收到第一条完整数据消息后解除。
+
+每个会话事件的 `metrics` 提供从收集开始到收到响应头、首条消息和当前事件的耗时，以及消息数、已接收字节、最近事件 ID 和协商协议。网络响应的字节数包含解码后预取的正文，自定义响应体按解析器已消费字节计数。
+
 ## 按行或字节块读取
 
 ```kotlin
@@ -204,6 +265,24 @@ client.byteFlow(request, chunkSize = 8192).collect { chunk -> println(chunk.size
 `client.cancelAll("feed")` 按普通 Tag 的值取消请求，传入 Class 对象也按值匹配。通过 `.tag<MyTag>(value)` 添加类型 Tag 后，使用 `client.cancelAll<MyTag>()`、`client.cancelAllByType(MyTag::class)` 或 Java 的 `client.cancelAllByType(MyTag.class)` 按键取消。范围包括共享 Dispatcher 的排队请求、运行请求和已返回但仍在读取的正文。
 
 事件流、行流和字节流共用 64 个阻塞读取名额。名额用满时，后续读取会排队，仍可通过取消或 Call 总超时退出。正文空闲超时从实际等待读取时开始计时。
+
+## HTTP 日志
+
+```kotlin
+import okcronet.CronetClient
+import okcronet.logging.HttpLoggingInterceptor
+
+fun withLogs(client: CronetClient): CronetClient {
+    val logging = HttpLoggingInterceptor { line -> println(line) }.apply {
+        level = HttpLoggingInterceptor.Level.HEADERS
+        redactHeader("X-Api-Key")
+        maxBodyBytes = 4096
+    }
+    return client.newBuilder().addInterceptor(logging).build()
+}
+```
+
+可选级别为 `NONE`（默认）、`BASIC`、`HEADERS`、`BODY`。基础日志包含状态、响应头耗时、协议和缓存命中。日志省略 URL 用户信息、查询和片段，默认遮盖 Authorization、Proxy-Authorization、Cookie 和 Set-Cookie。Demo 还遮盖 X-Api-Key。BODY 只预览受限的文本，默认最多 64 KiB，跳过一次性或自定义上传、流式和未知长度响应。正文内容按原文输出。
 
 ## POST
 ```kotlin

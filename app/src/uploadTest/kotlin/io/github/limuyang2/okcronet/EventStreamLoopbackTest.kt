@@ -3,6 +3,7 @@ package io.github.limuyang2.okcronet
 import android.app.Application
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.limuyang2.okcronet.demo.DemoViewModel
+import io.github.limuyang2.okcronet.demo.RequestLogEntry
 import io.github.limuyang2.okcronet.demo.TransferStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -11,7 +12,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okcronet.CronetClient
+import okcronet.CronetTimeoutException
 import okcronet.Dispatcher
+import okcronet.HttpStatusException
+import okcronet.TimeoutPhase
+import okcronet.coroutines.awaitString
 import okcronet.coroutines.executeAsync
 import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.Request
@@ -19,14 +24,19 @@ import okcronet.http.RequestBody.Companion.toRequestBody
 import okcronet.http.Response
 import okcronet.sse.EventSource
 import okcronet.sse.EventSourceListener
+import okcronet.sse.EventSourceOptions
 import okcronet.sse.EventSources
 import okcronet.sse.ServerSentEvent
+import okcronet.sse.SseEvent
 import okcronet.sse.eventSourceFlow
+import okcronet.sse.eventSourceSessionFlow
 import okio.buffer
 import okio.source
 import org.chromium.net.CronetEngine
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -83,7 +93,7 @@ class EventStreamLoopbackTest {
         val finished = worker.submit {
             server.accept().use { socket ->
                 socket.receive("POST", json)
-                socket.sendEvents("id: 12\nevent: delta\ndata: 你好\n\n")
+                socket.sendEvents(": ping\nretry: 1234\nid: 12\nevent: delta\ndata: 你好\n\n")
                 socket.awaitDisconnect()
             }
         }
@@ -95,6 +105,12 @@ class EventStreamLoopbackTest {
                     val state = withTimeout(5000) { model.events.first { it.eventCount == 1L } }
                     assertEquals(TransferStatus.Running, state.status)
                     assertTrue(state.messages.single().contains("你好"))
+                    assertEquals(1L, state.commentCount)
+                    assertEquals(1234L, state.retryMillis)
+                    val metrics = checkNotNull(state.metrics)
+                    assertEquals("12", metrics.lastEventId)
+                    assertTrue(metrics.receivedBytes > 0)
+                    assertTrue(metrics.firstEventDurationMillis!! >= metrics.responseHeadersDurationMillis)
                     assertTrue(model.logs.value.single().bodyPreview.contains("已跳过正文预览"))
                 } finally {
                     model.stopEvents()
@@ -102,6 +118,68 @@ class EventStreamLoopbackTest {
                 assertEquals(TransferStatus.Canceled, model.events.value.status)
             }
         }
+        finished.get(5, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun heartbeatOnlyConnectionTimesOutAndLogsHideCredentials() {
+        val finished = worker.submit {
+            server.accept().use { socket ->
+                socket.receive("GET")
+                socket.sendEvents(": ping\nretry: 10\n")
+                socket.awaitDisconnect()
+            }
+        }
+        val captured = CompletableFuture<RequestLogEntry>()
+        val logClient = CronetClient.Builder(engine).addInterceptor(
+            LogInterceptor(onCaptured = { captured.complete(it) })
+        ).build()
+        val authenticated = request.newBuilder().header("Authorization", "Bearer private")
+            .header("X-Api-Key", "private").build()
+        val options = EventSourceOptions.Builder().firstEventTimeoutMillis(700).build()
+        val seen = mutableListOf<SseEvent>()
+        val error = assertThrows(CronetTimeoutException::class.java) {
+            runBlocking {
+                withTimeout(5000) {
+                    logClient.eventSourceSessionFlow(authenticated, options).collect { seen += it }
+                }
+            }
+        }
+        assertEquals(TimeoutPhase.FIRST_EVENT, error.phase)
+        assertTrue(seen.first() is SseEvent.Open)
+        assertEquals("ping", (seen[1] as SseEvent.Comment).comment)
+        assertEquals(10L, (seen.last() as SseEvent.Retry).retryMillis)
+        assertFalse(captured.get(1, TimeUnit.SECONDS).requestHeaders.any { "private" in it.value })
+        finished.get(5, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun managedHttpFailureCapturesOnlyTheRequestedPrefixAndRedactsResponseLogs() {
+        val finished = worker.submit {
+            server.accept().use { socket ->
+                socket.receive("GET", stream = false)
+                socket.getOutputStream().write(
+                    ("HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\n" +
+                        "Retry-After: 10\r\nX-Request-ID: abc\r\nSet-Cookie: token=private\r\n" +
+                        "Connection: close\r\n\r\nlimited").toByteArray()
+                )
+                socket.awaitDisconnect()
+            }
+        }
+        val captured = CompletableFuture<RequestLogEntry>()
+        val logClient = CronetClient.Builder(engine).addInterceptor(
+            LogInterceptor(onCaptured = { captured.complete(it) })
+        ).build()
+        val call = logClient.newCall(request.newBuilder().errorBodyPreview(3, 1000).build())
+        val failure = assertThrows(HttpStatusException::class.java) {
+            runBlocking { withTimeout(5000) { call.awaitString() } }
+        }
+        assertEquals(429, failure.code)
+        assertEquals("abc", failure.requestId)
+        assertEquals(10000L, failure.retryAfterMillis)
+        assertEquals("lim", failure.errorBodyPreview?.utf8())
+        val headers = captured.get(1, TimeUnit.SECONDS).responseHeaders
+        assertEquals("██", headers.first { it.name.equals("Set-Cookie", true) }.value)
         finished.get(5, TimeUnit.SECONDS)
     }
 

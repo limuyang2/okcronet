@@ -2,7 +2,6 @@ package okcronet.coroutines
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,49 +15,49 @@ import okcronet.Call
 import okcronet.RealCall
 import okcronet.http.Request
 import okcronet.http.Response
-import okio.BufferedSource
 import java.io.IOException
-import java.net.ProtocolException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Cold UTF-8 lines from a successful response. A final unterminated line is included. */
 fun Call.Factory.lineFlow(request: Request, maxLineBytes: Int = 1024 * 1024): Flow<String> {
     require(maxLineBytes > 0)
-    return streamFlow(request) { response ->
-        val reader = StreamLineReader(response.successfulSource(), maxLineBytes)
-        reader::nextLine
+    return streamFlow(request) { response, _, deliver ->
+        val reader = StreamLineReader(successfulBody(response).source(), maxLineBytes)
+        while (true) {
+            val line = readStreamItem(reader::nextLine) ?: break
+            deliver(line)
+        }
     }
 }
 
 /** Cold stream of independently owned chunks, each containing at most [chunkSize] bytes. */
 fun Call.Factory.byteFlow(request: Request, chunkSize: Int = 8192): Flow<ByteArray> {
     require(chunkSize > 0)
-    return streamFlow(request) { response ->
-        val source = response.successfulSource()
-        val next: () -> ByteArray? = {
-            if (source.exhausted()) null
-            else source.readByteArray(minOf(chunkSize.toLong(), source.buffer.size))
+    return streamFlow(request) { response, _, deliver ->
+        val source = successfulBody(response).source()
+        while (true) {
+            val chunk = readStreamItem {
+                if (source.exhausted()) null
+                else source.readByteArray(minOf(chunkSize.toLong(), source.buffer.size))
+            }
+            deliver(chunk ?: break)
         }
-        next
     }
-}
-
-private fun Response.successfulSource(): BufferedSource {
-    if (!isSuccessful) throw ProtocolException("HTTP $code $message")
-    return body?.source() ?: throw ProtocolException("Missing response body")
 }
 
 internal fun <T : Any> Call.Factory.streamFlow(
     request: Request,
-    prepare: (Response) -> (() -> T?)?
+    consume: suspend Call.(Response, Long, suspend (T) -> Unit) -> Unit
 ): Flow<T> {
     val collected = if (request.body?.isOneShot() == true) AtomicBoolean() else null
+    val streamRequest = request.streaming()
     return flow {
         check(collected == null || collected.compareAndSet(false, true)) {
             "A one-shot request body cannot be collected twice"
         }
-        val call = newCall(request)
-        call.consumeStream(call.executeAsync(), prepare) { emit(it) }
+        val started = System.nanoTime()
+        val call = newCall(streamRequest)
+        call.useResponse(call.executeAsync()) { response -> call.consume(response, started) { emit(it) } }
     }
 }
 
@@ -67,39 +66,10 @@ private const val MAX_READS = 64
 private val readSlots = Semaphore(MAX_READS)
 private val streamReads = Dispatchers.IO.limitedParallelism(MAX_READS)
 
-internal suspend fun <T : Any> Call.consumeStream(
-    response: Response,
-    prepare: (Response) -> (() -> T?)?,
-    deliver: suspend (T) -> Unit
-) {
-    // A child job receives cancellation even while the collector or a blocking source
-    // is busy. Waiting for the collector's completion here would leave the read stuck.
-    val cancellation = Job(currentCoroutineContext()[Job])
-    cancellation.invokeOnCompletion { cause -> if (cause != null) cancel() }
-    try {
-        checkStreamActive()
-        val next = prepare(response) ?: return
-        while (true) {
-            val item = readStreamItem(next)
-            checkStreamActive()
-            deliver(item ?: return)
-        }
-    } catch (failure: Throwable) {
-        // A rejected response or failing consumer can leave a POST writer blocked
-        // before its first byte. Stop the Call before closing its last response.
-        cancel()
-        currentCoroutineContext().ensureActive()
-        throw failure
-    } finally {
-        cancellation.complete()
-        response.body?.close()
-    }
-}
-
-private suspend fun <T> Call.readStreamItem(next: () -> T?): T? {
+internal suspend fun <T> Call.readStreamItem(next: () -> T): T {
     val realCall = this as? RealCall
     try {
-        return coroutineScope {
+        val item = coroutineScope {
             realCall?.streamReadJob = coroutineContext.job
             try {
                 // Register first, then check for a cancellation that won the race.
@@ -109,6 +79,8 @@ private suspend fun <T> Call.readStreamItem(next: () -> T?): T? {
                 realCall?.streamReadJob = null
             }
         }
+        checkStreamActive()
+        return item
     } catch (failure: CancellationException) {
         // External Call cancellation and deadlines are IO failures to an active collector.
         checkStreamActive()
@@ -116,7 +88,7 @@ private suspend fun <T> Call.readStreamItem(next: () -> T?): T? {
     }
 }
 
-private suspend fun Call.checkStreamActive() {
+internal suspend fun Call.checkStreamActive() {
     currentCoroutineContext().ensureActive()
     if (this is RealCall) cancellationException()?.let { throw it }
     else if (isCanceled) throw IOException("Request canceled")

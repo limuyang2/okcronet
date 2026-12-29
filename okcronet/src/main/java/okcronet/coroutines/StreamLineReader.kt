@@ -10,12 +10,17 @@ internal class StreamLineReader(
     private val maxBytes: Int
 ) {
     private var skipLf = false
+    var consumedBytes = 0L
+        private set
 
     fun nextLine(): String? {
         if (skipLf) {
             skipLf = false
             if (!source.request(1)) return null
-            if (source.buffer[0] == LF) source.skip(1)
+            if (source.buffer[0] == LF) {
+                source.skip(1)
+                consumedBytes++
+            }
         }
 
         var scanned = 0L
@@ -27,10 +32,12 @@ internal class StreamLineReader(
             if (end >= 0) {
                 val line = source.readUtf8(end)
                 skipLf = source.readByte() == CR
+                consumedBytes += end + 1
                 return line
             }
             scanned = size
             if (!source.request(scanned + 1)) {
+                consumedBytes += scanned
                 return if (scanned == 0L) null else source.readUtf8(scanned)
             }
         }

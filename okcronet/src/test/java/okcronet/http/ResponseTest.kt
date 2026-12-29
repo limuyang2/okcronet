@@ -19,6 +19,28 @@ class ResponseTest {
     private val request = Request.Builder().url("https://example.com").build()
 
     @Test
+    fun retryAfterHandlesDatesDelaysDuplicatesAndOverflow() {
+        fun parse(vararg values: String, now: Long = 0): Long? {
+            val info = Info(mapOf("retry-after" to values.toList()))
+            return Response(request, info, ResponseBody.EMPTY).retryAfterMillis(now)
+        }
+        assertEquals(60000L, parse(" 60 "))
+        assertEquals(0L, parse("0"))
+        assertEquals(Long.MAX_VALUE, parse("99999999999999999999999"))
+        assertEquals(9800L, parse("Thu, 01 Jan 1970 00:00:10 GMT", now = 200))
+        assertEquals(0L, parse("Thu, 01 Jan 1970 00:00:10 GMT", now = 10001))
+        assertEquals(784111777000L, parse("Sunday, 06-Nov-94 08:49:37 GMT"))
+        assertEquals(784111777000L, parse("Sun Nov  6 08:49:37 1994"))
+        assertEquals(Long.MAX_VALUE, parse("Thu, 01 Jan 1970 00:00:10 GMT", now = Long.MIN_VALUE))
+        assertNull(parse("Mon, 30 Feb 2026 00:00:00 GMT"))
+        assertNull(parse())
+        assertNull(parse("1", "2"))
+        for (value in listOf("-1", "+20", "1.5", "", "Thu, 01 Jan 1970 00:00:10 GMT extra")) {
+            assertNull(parse(value))
+        }
+    }
+
+    @Test
     fun headersAreBuiltOnceInWireOrderWithCaseInsensitiveLookup() {
         val reads = AtomicInteger()
         val info = object : Info() {

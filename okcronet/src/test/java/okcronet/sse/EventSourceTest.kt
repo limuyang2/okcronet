@@ -5,6 +5,7 @@ import kotlinx.coroutines.runBlocking
 import okcronet.CronetClient
 import okcronet.CronetTimeoutException
 import okcronet.Dispatcher
+import okcronet.TimeoutPhase
 import okcronet.coroutines.executeAsync
 import okcronet.download.FakeRequest
 import okcronet.download.Info
@@ -131,9 +132,10 @@ class EventSourceTest {
             }
         }
         val client = CronetClient.Builder(engine).setReadTimeoutMillis(100).build()
-        assertThrows(CronetTimeoutException::class.java) {
+        val failure = assertThrows(CronetTimeoutException::class.java) {
             runBlocking { client.eventSourceFlow(request).toList() }
         }
+        assertEquals(TimeoutPhase.RESPONSE_HEADERS, failure.phase)
     }
 
     @Test
@@ -161,13 +163,15 @@ class EventSourceTest {
         }
         val options = EventSourceOptions.Builder().idleTimeoutMillis(100).build()
         val client = CronetClient.Builder(engine).build()
-        assertThrows(CronetTimeoutException::class.java) {
+        val idle = assertThrows(CronetTimeoutException::class.java) {
             runBlocking { client.eventSourceFlow(request, options).toList() }
         }
+        assertEquals(TimeoutPhase.READ, idle.phase)
         val timed = client.newBuilder().setCallTimeoutMillis(150).build()
-        assertThrows(CronetTimeoutException::class.java) {
+        val total = assertThrows(CronetTimeoutException::class.java) {
             runBlocking { timed.eventSourceFlow(request).toList() }
         }
+        assertEquals(TimeoutPhase.CALL, total.phase)
     }
 
     @Test(timeout = 5000)

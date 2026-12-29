@@ -8,6 +8,7 @@ import okcronet.http.MediaType;
 import okcronet.http.Request;
 import okcronet.http.RequestBody;
 import okcronet.http.Response;
+import okcronet.logging.HttpLoggingInterceptor;
 import okcronet.sse.EventSource;
 import okcronet.sse.EventSourceListener;
 import okcronet.sse.EventSourceOptions;
@@ -17,6 +18,7 @@ import okio.BufferedSink;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -44,6 +46,35 @@ public class JavaInteropTest {
             client.cancelAllByType(String.class);
             assertTrue(typed.isCanceled());
         }
+    }
+
+    @Test
+    public void structuredHttpErrorAndLoggingAreAvailableToJava() throws Exception {
+        Info limited = new Info(Collections.singletonMap("Retry-After", Collections.singletonList("7")),
+                429, "https://example.com/", false, 0L);
+        TestEngine transport = new TestEngine((builder, callback) ->
+                new FakeRequest(callback, new byte[] { 1, 2, 3 }, limited, 1));
+        StringBuilder output = new StringBuilder();
+        HttpLoggingInterceptor logging = new HttpLoggingInterceptor(output::append);
+        logging.setLevel(HttpLoggingInterceptor.Level.BODY);
+        logging.redactHeader("X-Key");
+        CronetClient client = new CronetClient.Builder(transport).addInterceptor(logging).build();
+        Request request = new Request.Builder().url("https://example.com/?token=private")
+                .header("X-Key", "private").errorBodyPreview(2).build();
+        assertEquals("https://example.com/", HttpLoggingInterceptor.logUrl(request.getUrl()));
+        assertEquals(TimeoutPhase.UNKNOWN, new CronetTimeoutException().getPhase());
+        CompletableFuture<HttpStatusException> result = new CompletableFuture<>();
+        EventSourceOptions options = new EventSourceOptions.Builder().firstEventTimeoutMillis(500).build();
+        EventSources.createFactory(client, options).newEventSource(request, new EventSourceListener() {
+            @Override public void onFailure(EventSource source, Throwable error, Response response) {
+                result.complete((HttpStatusException) error);
+            }
+        });
+        HttpStatusException error = result.get(3, TimeUnit.SECONDS);
+        assertEquals(429, error.getCode());
+        assertEquals(Long.valueOf(7000), error.getRetryAfterMillis());
+        assertEquals(2, error.getErrorBodyPreview().size());
+        assertFalse(output.toString().contains("private"));
     }
 
     @Test

@@ -134,7 +134,7 @@ internal class RealCall(
         if (state == State.ACTIVE && expired()) cancel(State.TIMEOUT)
         return when (state) {
             State.USER -> IOException("Request canceled")
-            State.TIMEOUT -> CronetTimeoutException()
+            State.TIMEOUT -> CronetTimeoutException(phase = TimeoutPhase.CALL)
             else -> null
         }
     }

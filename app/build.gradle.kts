@@ -67,7 +67,6 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
-    implementation(libs.squareup.okio)
     implementation(project(":okcronet"))
     implementation(libs.cronet.api)
     implementation(libs.cronet.bundled)

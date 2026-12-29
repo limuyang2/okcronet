@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import okcronet.CronetClient
 import okcronet.CronetTimeoutException
+import okcronet.TimeoutPhase
 import okcronet.download.FakeRequest
 import okcronet.download.Info
 import okcronet.download.TestEngine
@@ -47,6 +48,13 @@ class StreamSaturationTest {
                 runCatching { runBlocking { timed.eventSourceFlow(request).toList() } }.exceptionOrNull()
             }
             assertTrue(failure.get(2, TimeUnit.SECONDS) is CronetTimeoutException)
+
+            val options = EventSourceOptions.Builder().firstEventTimeoutMillis(150).build()
+            val firstTimeout = CompletableFuture.supplyAsync {
+                runCatching { runBlocking { client.eventSourceFlow(request, options).toList() } }.exceptionOrNull()
+            }
+            val firstError = firstTimeout.get(2, TimeUnit.SECONDS) as CronetTimeoutException
+            assertEquals(TimeoutPhase.FIRST_EVENT, firstError.phase)
 
             for (byTag in listOf(true, false)) {
                 val waiting = Probe()

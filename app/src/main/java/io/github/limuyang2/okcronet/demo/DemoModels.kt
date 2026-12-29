@@ -1,5 +1,6 @@
 package io.github.limuyang2.okcronet.demo
 
+import okcronet.sse.SseMetrics
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -93,10 +94,15 @@ data class EventStreamUiState(
     val post: Boolean = false,
     val body: String = """{"stream":true}""",
     val status: TransferStatus = TransferStatus.Idle,
-    val eventCount: Long = 0,
+    val metrics: SseMetrics? = null,
+    val elapsedMillis: Long = 0,
+    val commentCount: Long = 0,
+    val retryMillis: Long? = null,
     val messages: List<String> = emptyList(),
     val errorMessage: String? = null,
-)
+) {
+    val eventCount: Long get() = metrics?.eventCount ?: 0
+}
 
 data class DownloadUiState(
     val url: String = DefaultDownloadUrl,

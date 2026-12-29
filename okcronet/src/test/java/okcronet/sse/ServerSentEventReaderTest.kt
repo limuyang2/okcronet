@@ -10,6 +10,13 @@ import org.junit.Test
 import java.net.ProtocolException
 
 class ServerSentEventReaderTest {
+    private fun ServerSentEventReader.nextEvent(): ServerSentEvent? {
+        while (true) {
+            val frame = nextFrame() ?: return null
+            if (frame is ServerSentEventReader.Frame.Message) return frame.event
+        }
+    }
+
     private fun reader(input: String, limit: Int = 1024): ServerSentEventReader {
         val bytes = Buffer().writeUtf8(input)
         val source = object : ForwardingSource(bytes) {

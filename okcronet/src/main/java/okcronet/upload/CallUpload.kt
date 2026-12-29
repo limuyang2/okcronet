@@ -1,6 +1,7 @@
 package okcronet.upload
 
 import okcronet.CronetTimeoutException
+import okcronet.TimeoutPhase
 import okcronet.remainingNanos
 import java.io.Closeable
 import java.io.IOException
@@ -43,7 +44,7 @@ internal class CallUpload(private val reader: UploadReader) : Closeable {
             while (true) {
                 if (closed.get()) throw IOException("Upload closed")
                 val remaining = remainingNanos(writeTimeoutMillis, deadlineNanos, start)
-                if (remaining <= 0L) throw CronetTimeoutException("Upload rewind timed out")
+                if (remaining <= 0L) throw CronetTimeoutException("Upload rewind timed out", TimeoutPhase.WRITE)
                 if (inFlight == 0) break
                 try {
                     idle.awaitNanos(remaining)

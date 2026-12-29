@@ -8,6 +8,7 @@ import io.github.limuyang2.okcronet.LogInterceptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,7 +22,8 @@ import okcronet.http.MediaType.Companion.toMediaType
 import okcronet.http.MultipartBody
 import okcronet.http.Request
 import okcronet.http.RequestBody.Companion.toRequestBody
-import okcronet.sse.eventSourceFlow
+import okcronet.sse.SseEvent
+import okcronet.sse.eventSourceSessionFlow
 import org.chromium.net.RequestFinishedInfo
 import java.io.File
 import java.util.Date
@@ -193,7 +195,7 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
                 call.execute().use { response ->
                     val bodyText = response.body?.string().orEmpty()
                     val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
-                    val headers = response.headers.map { HeaderPair(it.first, it.second) }
+                    val headers = LogInterceptor.logHeaders(response.headers)
 
                     if (requestSeq.get() != token) return@use
                     _requestState.update { state ->
@@ -524,35 +526,53 @@ class DemoViewModel(application: Application) : AndroidViewModel(application) {
     fun startEvents() {
         if (eventJob?.isActive == true) return
         val config = _events.value
-        _events.value = config.copy(
-            status = TransferStatus.Running, eventCount = 0, messages = emptyList(), errorMessage = null
-        )
+        _events.value = EventStreamUiState(config.url, config.post, config.body, status = TransferStatus.Running)
         eventJob = viewModelScope.launch {
+            val start = System.nanoTime()
+            val timer = launch {
+                while (true) {
+                    delay(1000)
+                    _events.update { it.copy(elapsedMillis = (System.nanoTime() - start) / 1_000_000) }
+                }
+            }
             try {
                 val builder = Request.Builder().url(config.url.trim())
                 if (config.post) builder.post(config.body.toRequestBody(JSON_MEDIA_TYPE))
-                eventClient.eventSourceFlow(builder.build()).collect { event ->
-                    val message = buildString {
-                        append(event.type?.take(80) ?: "message")
-                        event.id?.let { append("  ·  ").append(it.take(80)) }
-                        appendLine()
-                        append(event.data.take(2048))
-                        if (event.data.length > 2048) append("…")
-                    }
-                    _events.update {
-                        it.copy(
-                            eventCount = it.eventCount + 1,
-                            messages = (listOf(message) + it.messages).take(MAX_LOG_ENTRIES)
-                        )
-                    }
+                eventClient.eventSourceSessionFlow(builder.build()).collect { event ->
+                    _events.update { it.withEvent(event) }
                 }
-                _events.update { it.copy(status = TransferStatus.Completed) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _events.update {
-                    it.copy(status = TransferStatus.Failed, errorMessage = e.message ?: e.javaClass.simpleName)
+                    it.copy(
+                        status = TransferStatus.Failed,
+                        elapsedMillis = (System.nanoTime() - start) / 1_000_000,
+                        errorMessage = e.message ?: e.javaClass.simpleName
+                    )
                 }
+            } finally {
+                timer.cancel()
+            }
+        }
+    }
+
+    private fun EventStreamUiState.withEvent(event: SseEvent): EventStreamUiState {
+        val current = copy(metrics = event.metrics, elapsedMillis = event.metrics.durationMillis)
+        return when (event) {
+            is SseEvent.Open -> current
+            is SseEvent.Closed -> current.copy(status = TransferStatus.Completed)
+            is SseEvent.Comment -> current.copy(commentCount = commentCount + 1)
+            is SseEvent.Retry -> current.copy(retryMillis = event.retryMillis)
+            is SseEvent.Message -> {
+                val message = buildString {
+                    append(event.type?.take(80) ?: "message")
+                    event.id?.let { append("  ·  ").append(it.take(80)) }
+                    appendLine()
+                    append(event.data.take(2048))
+                    if (event.data.length > 2048) append("…")
+                }
+                current.copy(messages = (listOf(message) + messages).take(MAX_LOG_ENTRIES))
             }
         }
     }

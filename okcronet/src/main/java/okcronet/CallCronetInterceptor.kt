@@ -30,7 +30,6 @@ import okcronet.http.Request
 import okcronet.http.Response
 import okcronet.http.cookieHeader
 import okcronet.upload.CallUpload
-import okcronet.upload.ReaderUploadDataProvider
 import okcronet.upload.UploadProgressConfig
 import okcronet.upload.UploadProgressDispatcher
 import okcronet.upload.UploadReaderFactory
@@ -144,27 +143,26 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             val callback = ResponseCallback(original, readTimeoutMillis, jar, client.isFollowRedirect)
             callback.managedRedirects = managed
             callback.requestMethod = request.method
-            val provider = if (request.body != null) upload?.provider() else null
-            val response = executeHop(call, request, headers, callback, provider, writeTimeoutMillis)
+            val hopUpload = if (request.body != null) upload else null
+            val response = executeHop(call, request, headers, callback, hopUpload, writeTimeoutMillis)
             val location = callback.redirectLocation
             if (location == null) {
-                upload?.transferToFinalHop()
+                hopUpload?.transferToFinalHop()
                 if (redirects.isEmpty()) return response
                 val info = RedirectInfo(response.urlResponseInfo, redirects, received)
                 return response.newBuilder().urlResponseInfo(info).build()
             }
-            provider?.close()
             response.use {
                 if (redirects.size >= 20) throw ProtocolException("Too many redirects")
                 redirects += it.url
                 received += it.receivedByteCount
                 request = request.redirect(it.code, location)
             }
-            if (provider != null && upload != null) {
+            if (hopUpload != null) {
                 if (request.body == null) {
-                    upload.close()
+                    hopUpload.close()
                 } else {
-                    upload.rewind(writeTimeoutMillis, call.deadlineNanos)
+                    hopUpload.rewind(writeTimeoutMillis, call.deadlineNanos)
                 }
             }
         }
@@ -192,7 +190,8 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             executor.execute(task)
             return task.get(remainingNanos(readTimeoutMillis, call.deadlineNanos), TimeUnit.NANOSECONDS)
         } catch (_: TimeoutException) {
-            throw CronetTimeoutException("Cookie load timed out")
+            call.checkCanceled()
+            throw CronetTimeoutException("Cookie load timed out", TimeoutPhase.RESPONSE_HEADERS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw InterruptedIOException("Request interrupted").apply { initCause(e) }
@@ -214,9 +213,10 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
         request: Request,
         headers: Headers,
         callback: ResponseCallback,
-        upload: ReaderUploadDataProvider?,
+        hopUpload: CallUpload?,
         writeTimeoutMillis: Long
     ): Response {
+        val upload = hopUpload?.provider()
         callback.deadlineNanos = call.deadlineNanos
         callback.call = call as? RealCall
         callback.progress = request.tag(DownloadProgressConfig::class)?.dispatcher(call)
@@ -225,12 +225,10 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
                 downloads.remove(callback)
                 chainFinished && downloads.isEmpty()
             }
-            if (finished) {
-                (call as? RealCall)?.bodyEnded()
-                // A final response can end before Cronet finishes reading a POST.
-                // Releasing the provider alone cannot wake an in-flight pipe read.
-                activeUpload.get()?.cancel()
-            }
+            // An interceptor may close this body and proceed again before the chain returns.
+            // Only managed redirects need this upload to survive closing this response.
+            if (callback.redirectLocation == null && callback.downloadControl != null) hopUpload?.cancel()
+            if (finished) (call as? RealCall)?.bodyEnded()
             client.dispatcher.released(callback)
         }
         client.dispatcher.track(callback, call)
@@ -258,6 +256,7 @@ class CallCronetInterceptor(private val client: CronetClient) : Interceptor {
             }
             val response = callback.response
             call.checkCanceled()
+            if (callback.redirectLocation != null) upload?.close()
             return response
         } catch (failure: Throwable) {
             callback.abort(failure as? IOException ?: IOException(failure))

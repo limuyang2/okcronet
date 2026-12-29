@@ -28,6 +28,8 @@ You need to reference both the OkCronet library and the Cronet library.
 implementation("io.github.limuyang2:okcronet:2.1.0")
 ```
 
+The 2.1.0 core library uses the Kotlin 2.5.0 toolchain and emits Kotlin 2.3 metadata and JVM 1.8 bytecode. Standalone Android consumers compiled with Kotlin Gradle plugin versions 2.2.10, 2.3.20, 2.4.21 and 2.5.0. Okio and kotlinx-coroutines-core are transitive API dependencies. See the [tested configurations](docs/2.1.0-streaming-plan.md#7-消费者兼容性).
+
 ## Cronet Library:
 Ensure `google()` is included in your repositories.
 
@@ -134,6 +136,35 @@ suspend fun fetch(client: CronetClient, request: Request): String? =
 
 Each call executes once. `executeAsync()` uses `enqueue()` and returns HTTP error responses too. Canceling the coroutine while waiting cancels the call and closes any undelivered body. A request timeout propagates as `CronetTimeoutException`. After return, the caller owns the response. Keep blocking reads on an I/O dispatcher and close the response with `use`.
 
+### Managed responses and HTTP errors
+
+`call.executeAsync { response -> ... }` and `client.executeAsync(request) { ... }` run a synchronous conversion on the IO dispatcher for any HTTP status. Consume the body inside the block. The library closes it on return, failure or cancellation. Canceling interrupts blocking reads.
+
+```kotlin
+import okcronet.CronetClient
+import okcronet.HttpStatusException
+import okcronet.coroutines.awaitString
+import okcronet.coroutines.executeAsync
+import okcronet.http.Request
+
+suspend fun readStatus(client: CronetClient, request: Request): Int =
+    client.executeAsync(request) { it.code }
+
+suspend fun readText(client: CronetClient, request: Request): String {
+    val input = request.newBuilder().errorBodyPreview(4096, 500).build()
+    return try {
+        client.newCall(input).awaitString()
+    } catch (e: HttpStatusException) {
+        println("HTTP ${e.code}, requestId=${e.requestId}, retryAfterMs=${e.retryAfterMillis}")
+        throw e
+    }
+}
+```
+
+`awaitString()`, `awaitBytes()` and `awaitByteString()` read an entire successful body into memory. Use a new Call for each operation. The shortcuts, line and byte streams, and SSE throw `HttpStatusException` (a `ProtocolException`) for rejected HTTP statuses. It exposes `code`, `url`, `headers`, `requestId` (X-Request-ID) and `retryAfterMillis`. Error previews are off by default. The example captures up to 4096 bytes within 500 ms. Read the available ByteString prefix from `e.errorBodyPreview`.
+
+`response.retryAfterMillis()` accepts seconds or an HTTP date. It returns zero for a past date and null for missing, duplicate or invalid values. `CronetTimeoutException.phase` reports `CALL`, `RESPONSE_HEADERS` (including cookie waits), `READ`, `WRITE`, `FIRST_EVENT` or `UNKNOWN`.
+
 ## Server-sent events
 
 Since 2.1.0 the core library supports GET subscriptions and streaming POST responses. Pass a Request with your method, body and headers. SSE disables caching and adds `Accept: text/event-stream` if absent.
@@ -183,6 +214,36 @@ EventSource stream = EventSources.createFactory(client).newEventSource(
 
 Callbacks run serially on background threads. The listener receives `onOpen` when a stream is accepted, `onClosed` for normal completion and `onFailure` for errors or `stream.cancel()`. Callback responses expose metadata with an empty body.
 
+### SSE lifecycle and metrics
+
+```kotlin
+import okcronet.CronetClient
+import okcronet.http.Request
+import okcronet.sse.EventSourceOptions
+import okcronet.sse.SseEvent
+import okcronet.sse.eventSourceSessionFlow
+
+suspend fun observe(client: CronetClient, request: Request) {
+    val options = EventSourceOptions.Builder()
+        .firstEventTimeoutMillis(15_000)
+        .idleTimeoutMillis(60_000)
+        .build()
+    client.eventSourceSessionFlow(request, options).collect { event ->
+        when (event) {
+            is SseEvent.Open -> println(event.response.code)
+            is SseEvent.Message -> println(event.data)
+            is SseEvent.Comment -> println(event.comment)
+            is SseEvent.Retry -> println(event.retryMillis)
+            is SseEvent.Closed -> println(event.metrics.eventCount)
+        }
+    }
+}
+```
+
+`Open` delivers validated response metadata with an empty body. Comments and valid retry lines are delivered immediately, corresponding to `onComment` and `onRetry` in the callback API. The ordinary `eventSourceFlow` only emits data messages. HTTP 204 emits only `Closed`. Failures propagate as exceptions. The first-event timeout defaults to zero. It runs from header acceptance through the first complete data message, including time waiting for a read slot. Heartbeats and retry hints never reset it.
+
+Each session event carries `metrics` with elapsed time from collection to headers, first message and current event, message count, received bytes, last event ID and negotiated protocol. Network bytes include decoded body prefetch. Custom response bodies report bytes consumed by the parser.
+
 ## Line and byte streams
 
 ```kotlin
@@ -198,6 +259,24 @@ Each example starts its own request. Both require HTTP 2xx, honor client timeout
 `client.cancelAll("feed")` matches an untyped tag by value, including a Class object used as the tag. For `.tag<MyTag>(value)`, cancel by key with `client.cancelAll<MyTag>()`, `client.cancelAllByType(MyTag::class)` or Java's `client.cancelAllByType(MyTag.class)`. Cancellation covers queued calls, running calls and open response bodies on the shared dispatcher.
 
 Event, line and byte streams share 64 concurrent blocking reads. Additional reads wait for a slot and can exit on cancellation or an overall Call timeout. The body idle timeout starts when a read waits for data.
+
+## HTTP logging
+
+```kotlin
+import okcronet.CronetClient
+import okcronet.logging.HttpLoggingInterceptor
+
+fun withLogs(client: CronetClient): CronetClient {
+    val logging = HttpLoggingInterceptor { line -> println(line) }.apply {
+        level = HttpLoggingInterceptor.Level.HEADERS
+        redactHeader("X-Api-Key")
+        maxBodyBytes = 4096
+    }
+    return client.newBuilder().addInterceptor(logging).build()
+}
+```
+
+Levels are `NONE` (default), `BASIC`, `HEADERS` and `BODY`. Basic logging includes status, time to response headers, protocol and cache hits. URLs omit user info, queries and fragments. Authorization, Proxy-Authorization, Cookie and Set-Cookie are masked by default. The demo also masks X-Api-Key. BODY previews bounded text (64 KiB by default), skipping one-shot or custom uploads, streaming and unknown-length responses. Body contents are logged verbatim.
 
 ## POST
 ```kotlin

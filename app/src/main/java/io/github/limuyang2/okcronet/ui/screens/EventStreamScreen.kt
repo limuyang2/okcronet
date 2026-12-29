@@ -25,8 +25,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.limuyang2.okcronet.demo.EventStreamUiState
 import io.github.limuyang2.okcronet.demo.TransferStatus
+import io.github.limuyang2.okcronet.demo.formatBytes
+import io.github.limuyang2.okcronet.demo.formatDuration
 import io.github.limuyang2.okcronet.ui.components.CodeBlock
 import io.github.limuyang2.okcronet.ui.components.ErrorBanner
+import io.github.limuyang2.okcronet.ui.components.MetricTile
 import io.github.limuyang2.okcronet.ui.components.SectionCard
 import io.github.limuyang2.okcronet.ui.components.StatusPill
 
@@ -53,7 +56,12 @@ fun EventStreamScreen(
                 ) {
                     Text("事件流", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     StatusPill(
-                        text = state.status.label,
+                        text = when {
+                            !running -> state.status.label
+                            state.metrics == null -> "连接中"
+                            state.eventCount == 0L -> "已连接 · 等待首条事件"
+                            else -> "接收中"
+                        },
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     )
@@ -107,6 +115,26 @@ fun EventStreamScreen(
             }
         }
         state.errorMessage?.let { message -> item { ErrorBanner(message) } }
+        state.metrics?.let { metrics ->
+            item {
+                SectionCard {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile("响应头", formatDuration(metrics.responseHeadersDurationMillis), Modifier.weight(1f))
+                        MetricTile("首条事件", formatDuration(metrics.firstEventDurationMillis), Modifier.weight(1f))
+                        MetricTile("持续时间", formatDuration(state.elapsedMillis), Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile("协议", metrics.negotiatedProtocol.orEmpty().ifBlank { "未知" }, Modifier.weight(1f))
+                        MetricTile("已接收", formatBytes(metrics.receivedBytes), Modifier.weight(1f))
+                        MetricTile("最近 ID", metrics.lastEventId ?: "--", Modifier.weight(1f))
+                    }
+                    if (state.commentCount > 0 || state.retryMillis != null) {
+                        val retry = state.retryMillis?.let { "  ·  建议重试间隔 ${formatDuration(it)}" }.orEmpty()
+                        Text("注释 / 心跳 ${state.commentCount}$retry", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
         item {
             Text(
                 text = "已接收 ${state.eventCount} 条事件",

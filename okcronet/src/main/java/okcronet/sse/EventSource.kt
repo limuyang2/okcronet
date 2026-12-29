@@ -17,6 +17,8 @@ interface EventSource {
 abstract class EventSourceListener {
     open fun onOpen(eventSource: EventSource, response: Response) = Unit
     open fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) = Unit
+    open fun onComment(eventSource: EventSource, comment: String) = Unit
+    open fun onRetry(eventSource: EventSource, retryMillis: Long) = Unit
     open fun onClosed(eventSource: EventSource) = Unit
     open fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) = Unit
 }
@@ -31,10 +33,12 @@ data class ServerSentEvent(
 
 class EventSourceOptions private constructor(
     val idleTimeoutMillis: Long,
+    val firstEventTimeoutMillis: Long,
     val maxEventBytes: Int
 ) {
     class Builder {
         private var idleTimeoutMillis = 0L
+        private var firstEventTimeoutMillis = 0L
         private var maxEventBytes = 1024 * 1024
 
         /** Idle wait for body bytes after opening. Zero disables the idle timeout. */
@@ -43,13 +47,19 @@ class EventSourceOptions private constructor(
             idleTimeoutMillis = value
         }
 
+        /** Time from accepting headers to the first data event. Heartbeats never reset it. */
+        fun firstEventTimeoutMillis(value: Long) = apply {
+            require(value >= 0) { "firstEventTimeoutMillis must be non-negative" }
+            firstEventTimeoutMillis = value
+        }
+
         /** Limits both a raw line and the UTF-8 data of one event, including joining LFs. */
         fun maxEventBytes(value: Int) = apply {
             require(value > 0) { "maxEventBytes must be positive" }
             maxEventBytes = value
         }
 
-        fun build() = EventSourceOptions(idleTimeoutMillis, maxEventBytes)
+        fun build() = EventSourceOptions(idleTimeoutMillis, firstEventTimeoutMillis, maxEventBytes)
     }
 
     internal companion object {
